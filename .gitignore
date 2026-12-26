@@ -1,0 +1,33 @@
+.vs/
+.kilo
+.vscode
+/*.txt
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+target/
+*.raw
+*.log
+AGENTS.md
+dist/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# QuteBee-Debug
+emu/
+
+# Python
+__pycache__/
+.venv/
+venv/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+.mypy_cache/
+.ruff_cache/
