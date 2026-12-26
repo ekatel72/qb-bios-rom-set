@@ -37,6 +37,10 @@ from qutebee_debug import (  # noqa: E402
 
 DEFAULT_RTC_STR = "1995-01-01T00:00:00"
 DEFAULT_PROMPT_RE = re.compile(r"^[A-Z]:?(?:\\[^\n]*)?>\s*$")
+DEFAULT_DIPSW = (62, 227, 123)
+# SW4 (memsw[3]) bit3 (0x08) enables the 0xCC000 Sound ROM for N88-BASIC(86).
+DEFAULT_MEMSW = (72, 5, 4, 8, 1, 0, 0, 110)
+DEFAULT_MEMSW_NO_SOUND_ROM = (72, 5, 4, 0, 1, 0, 0, 110)
 NEC_COPYRIGHT_BYTES = b"Copyright (C) 1983 by NEC Corporation"
 NEC_COPYRIGHT_OFFSET = 0x00DD8
 
@@ -113,8 +117,8 @@ def build_test_config_toml(
     cpu: str = "v30",
     ext_mem_kb: int = 0,
     clock_mhz: float = 20.0,
-    dipsw: tuple[int, int, int] = (62, 227, 123),
-    memsw: tuple[int, ...] = (72, 5, 4, 0, 1, 0, 0, 110),
+    dipsw: tuple[int, int, int] = DEFAULT_DIPSW,
+    memsw: tuple[int, ...] = DEFAULT_MEMSW,
     enable_sound86: bool = True,
     pit_clock_8mhz: bool = False,
     io_wait_enabled: bool = True,
@@ -172,11 +176,20 @@ def open_session(
     hd1: Path | None = None,
     cpu: str = "v30",
     ext_mem_kb: int = 0,
+    dipsw: tuple[int, int, int] = DEFAULT_DIPSW,
+    memsw: tuple[int, ...] = DEFAULT_MEMSW,
+    enable_sound86: bool = True,
+    disable_audio_synth: bool = False,
     deterministic_rtc: str = DEFAULT_RTC_STR,
     use_gui: bool | None = None,
     transport: str = "unix",
 ) -> Generator[BaseSession, None, None]:
-    """Open a QuteBee-Debug session (Headless FFI by default, or GUI IPC with `use_gui=True`)."""
+    """Open a QuteBee-Debug session (Headless FFI by default, or GUI IPC with `use_gui=True`).
+
+    Note: passing `disable_audio_synth=True` causes QuteBee-Debug to force
+    `enable_sound86 = false` and skip loading `sound_rom` (leaving 0xCC000-0xCFFFF
+    unmapped as 0xFF). It defaults to `False` so `sound_rom` is mapped as configured.
+    """
     bios_path = bios_rom or (DEFAULT_REAL_ROM_DIR / "bios_ux.rom")
     itf_path = itf_rom or (DEFAULT_REAL_ROM_DIR / "itf_ux.rom")
     font_path = font_rom or (DEFAULT_REAL_ROM_DIR / "font_ux.rom")
@@ -200,6 +213,9 @@ def open_session(
                 hd1=hd1,
                 cpu=cpu,
                 ext_mem_kb=ext_mem_kb,
+                dipsw=dipsw,
+                memsw=memsw,
+                enable_sound86=enable_sound86,
             ),
             encoding="utf-8",
         )
@@ -211,7 +227,7 @@ def open_session(
                 deterministic_rtc=rtc,
                 disk_readonly=True,
                 skip_sf2=True,
-                disable_audio_synth=True,
+                disable_audio_synth=disable_audio_synth,
                 transport=transport,
                 gui_path=DEFAULT_QUTEBEE_BIN,
             )
@@ -221,7 +237,7 @@ def open_session(
                 deterministic_rtc=rtc,
                 disk_readonly=True,
                 skip_sf2=True,
-                disable_audio_synth=True,
+                disable_audio_synth=disable_audio_synth,
                 lib_path=DEFAULT_FFI_LIB,
             )
 
@@ -465,7 +481,10 @@ __all__ = [
     "AccessKind",
     "BaseSession",
     "CSystemSnapshot",
+    "DEFAULT_DIPSW",
     "DEFAULT_FFI_LIB",
+    "DEFAULT_MEMSW",
+    "DEFAULT_MEMSW_NO_SOUND_ROM",
     "DEFAULT_PROMPT_RE",
     "DEFAULT_QUTEBEE_BIN",
     "DEFAULT_REAL_ROM_DIR",

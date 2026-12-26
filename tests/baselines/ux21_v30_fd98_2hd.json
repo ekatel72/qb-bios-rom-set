@@ -312,7 +312,7 @@
             72,
             5,
             4,
-            0,
+            8,
             1,
             0,
             0,
@@ -533,13 +533,13 @@
             {
               "slot_id": 0,
               "kind": 1,
-              "enabled": false,
-              "irq": 255,
+              "enabled": true,
+              "irq": 12,
               "dma_channel": 255,
-              "port_first": 0,
-              "port_last": 0,
-              "ext_rom_base": 0,
-              "ext_rom_size": 0
+              "port_first": 392,
+              "port_last": 42094,
+              "ext_rom_base": 835584,
+              "ext_rom_size": 16384
             },
             {
               "slot_id": 1,
@@ -691,7 +691,7 @@
       },
       "snapshot": {
         "frame_number": 134,
-        "total_cycles": 48193120,
+        "total_cycles": 48193128,
         "cpu_freq_hz": 20000000,
         "target_frame_rate_hz": 56.4231346483705,
         "io_wait_enabled": true,
@@ -715,7 +715,7 @@
           "protected_mode": false,
           "hlt_state": 0,
           "phys_pc": 130048,
-          "cycles": 48193120
+          "cycles": 48193128
         },
         "pic": {
           "master": {
@@ -739,9 +739,9 @@
           },
           "slave": {
             "imr": 247,
-            "irr": 32,
+            "irr": 48,
             "isr": 0,
-            "irq_line": 40,
+            "irq_line": 56,
             "icw": [
               0,
               17,
@@ -766,7 +766,7 @@
               "ch": 0,
               "reload": 65536,
               "pending_reload": 65536,
-              "counter": 56726,
+              "counter": 56725,
               "latch": 65531,
               "mode": 0,
               "rl_mode": 3,
@@ -778,7 +778,7 @@
               "ch": 1,
               "reload": 1229,
               "pending_reload": 1229,
-              "counter": 189,
+              "counter": 188,
               "latch": 65530,
               "mode": 3,
               "rl_mode": 3,
@@ -879,7 +879,7 @@
             72,
             5,
             4,
-            0,
+            8,
             1,
             0,
             0,
@@ -1100,13 +1100,13 @@
             {
               "slot_id": 0,
               "kind": 1,
-              "enabled": false,
-              "irq": 255,
+              "enabled": true,
+              "irq": 12,
               "dma_channel": 255,
-              "port_first": 0,
-              "port_last": 0,
-              "ext_rom_base": 0,
-              "ext_rom_size": 0
+              "port_first": 392,
+              "port_last": 42094,
+              "ext_rom_base": 835584,
+              "ext_rom_size": 16384
             },
             {
               "slot_id": 1,
