@@ -6,8 +6,10 @@
 ; Implements:
 ;   - int_dummy_iret : Safe default IRET for unused exceptions/software INTs
 ;   - int02_nmi      : NMI handler (safe IRET)
-;   - int08_irq0_pit : IRQ0 interval timer countdown + Master EOI
-;   - int09_irq1_kbd : IRQ1 keyboard USART drain + Master EOI (Phase 5 expands)
+;   - int08_irq0_pit : IRQ0 interval timer countdown + INT 07h + Master EOI
+;   - int09_irq1_kbd : IRQ1 8251A keyboard scancode -> bitmap, shift state,
+;                      FD80:0E00 lookup, ring buffer (0000:0502-0527),
+;                      STOP (INT 06h) / COPY (INT 05h), Master EOI
 ;   - int12_irq10_fd2: IRQ10 640 KB FDC completion + Slave/Master EOI
 ;   - int13_irq11_fd1: IRQ11 1 MB FDC completion + Slave/Master EOI
 ;   - int_irq_m_eoi  : Generic Master PIC IRQ EOI handler
@@ -37,8 +39,21 @@ int08_irq0_pit:
         mov     [WA_TIMER_CNT], ax
         jnz     .eoi
 
-        ; Send Master EOI before invoking INT 07h callback
-        mov     al, 0x20
+        ; Mask IRQ0 unless continuous mode bit is set in WA_TIMER_MODE (058Ch),
+        ; reload if continuous, send Master EOI, then invoke INT 07h callback.
+        mov     ax, [WA_TIMER_RELOAD]
+        or      ax, ax
+        jz      .oneshot_done
+        mov     [WA_TIMER_CNT], ax
+        jmp     short .fire_cb
+
+.oneshot_done:
+        in      al, 0x02
+        or      al, 0x01                ; Mask IRQ0 after one-shot completes
+        out     0x02, al
+
+.fire_cb:
+        mov     al, 0x20                ; Master PIC EOI before user callback
         out     0x00, al
         int     0x07
         pop     ds
@@ -53,13 +68,172 @@ int08_irq0_pit:
         iret
 
 ; -----------------------------------------------------------------------------
-; INT 09h (IRQ1): Keyboard 8251A USART (minimal drain for Phase 4; Phase 5 expands)
+; INT 09h (IRQ1): Keyboard 8251A USART Interrupt Handler
+; -----------------------------------------------------------------------------
+; Reads 1-byte scancode from port 0x41:
+;   bit 7 == 0: Make (key press)
+;   bit 7 == 1: Break (key release)
+; Updates:
+;   - 0000:052A..0539: 128-bit key pressed bitmap
+;   - 0000:053A      : Shift flags (bit0=SHIFT, 1=CAPS, 2=KANA, 3=GRPH, 4=CTRL)
+;   - 0000:0502..0521: 16-entry ring buffer (lo=char, hi=scancode)
+;   - 0000:0524/0526/0528: head, tail, count
+; Dispatches STOP (0x60 -> INT 06h) and COPY (0x61 -> INT 05h).
 ; -----------------------------------------------------------------------------
 int09_irq1_kbd:
         push    ax
-        in      al, 0x41                ; Drain received scancode from 8251A
+        push    bx
+        push    cx
+        push    si
+        push    di
+        push    ds
+        push    es
+
+        cld
+        xor     ax, ax
+        mov     ds, ax
+
+        in      al, 0x41                ; Read scancode from 8251A
+        mov     bl, al
+        and     bl, 0x7F                ; BL = key code 0x00..0x7F
+        mov     bh, al
+        and     bh, 0x80                ; BH = 0x00 (Make) or 0x80 (Break)
+
+        ; 1. Update 16-byte key press bitmap at 0000:052A..0539
+        mov     si, bx
+        and     si, 0x007F
+        mov     cl, 3
+        shr     si, cl                  ; SI = byte index 0..15
+        mov     cl, bl
+        and     cl, 0x07                ; CL = bit index 0..7
+        mov     al, 1
+        shl     al, cl                  ; AL = bit mask
+        or      bh, bh
+        jnz     .bitmap_break
+        or      [WA_KB_BITMAP + si], al
+        jmp     short .check_modifiers
+.bitmap_break:
+        not     al
+        and     [WA_KB_BITMAP + si], al
+
+.check_modifiers:
+        ; 2. Check modifier keys (0x70=SHIFT, 0x71=CAPS, 0x72=KANA, 0x73=GRPH, 0x74=CTRL)
+        cmp     bl, 0x70
+        jb      .not_modifier
+        cmp     bl, 0x74
+        ja      .eoi_near               ; Ignore 0x75..0x7F
+
+        mov     cl, bl
+        sub     cl, 0x70                ; Bit 0..4
+        mov     al, 1
+        shl     al, cl
+        or      bh, bh
+        jnz     .mod_break
+        or      [WA_KB_SHIFT], al
+        jmp     .eoi
+.mod_break:
+        not     al
+        and     [WA_KB_SHIFT], al
+.eoi_near:
+        jmp     .eoi
+
+.not_modifier:
+        ; Ignore Break events for non-modifier keys
+        or      bh, bh
+        jnz     .eoi_near
+
+        ; 3. Special interrupt keys: STOP (0x60 -> INT 06h), COPY (0x61 -> INT 05h)
+        cmp     bl, 0x60
+        jne     .chk_copy
+        mov     al, 0x20                ; Master EOI before INT 06h
+        out     0x00, al
+        int     0x06
+        jmp     .done_no_eoi
+
+.chk_copy:
+        cmp     bl, 0x61
+        jne     .translate_key
+        mov     al, 0x20                ; Master EOI before INT 05h
+        out     0x00, al
+        int     0x05
+        jmp     .done_no_eoi
+
+.translate_key:
+        ; 4. Translate scancode BL -> AL (ASCII/Kana char) via [WA_KEY_TBL_PTR]
+        xor     al, al                  ; Default char = 0x00 (function / special keys)
+        cmp     bl, 0x60
+        jae     .enqueue                ; 0x62..0x6F (F1..F10, VF1..VF5): char=0, scan=BL
+
+        ; Choose layer 0..7 from WA_KB_SHIFT:
+        ;   bit4=CTRL(7), bit3=GRPH(6), bit2=KANA(4/5), bit1=CAPS(2/3), bit0=SHIFT(1)
+        mov     ah, [WA_KB_SHIFT]
+        xor     cx, cx                  ; Layer = 0 (Normal)
+        test    ah, 0x10                ; CTRL?
+        jz      .chk_grph
+        mov     cl, 7
+        jmp     short .lookup_layer
+.chk_grph:
+        test    ah, 0x08                ; GRPH?
+        jz      .chk_kana
+        mov     cl, 6
+        jmp     short .lookup_layer
+.chk_kana:
+        test    ah, 0x04                ; KANA?
+        jz      .chk_caps
+        mov     cl, 4
+        test    ah, 0x01                ; KANA + SHIFT?
+        jz      .lookup_layer
+        mov     cl, 5
+        jmp     short .lookup_layer
+.chk_caps:
+        test    ah, 0x02                ; CAPS?
+        jz      .chk_shift
+        mov     cl, 2
+        test    ah, 0x01                ; CAPS + SHIFT?
+        jz      .lookup_layer
+        mov     cl, 3
+        jmp     short .lookup_layer
+.chk_shift:
+        test    ah, 0x01                ; SHIFT?
+        jz      .lookup_layer
+        mov     cl, 1
+
+.lookup_layer:
+        ; Table offset = layer * 96 + BL
+        mov     al, 96
+        mul     cl                      ; AX = layer * 96
+        xor     bh, bh
+        add     ax, bx                  ; AX = layer * 96 + scancode
+        les     si, [WA_KEY_TBL_PTR]    ; ES:SI = FD80:0E00
+        add     si, ax
+        mov     al, [es:si]             ; AL = translated character code
+
+.enqueue:
+        ; 5. Push (AH = scancode BL, AL = char) into 16-entry ring buffer
+        cmp     byte [WA_KB_COUNT], 16
+        jae     .eoi                    ; Buffer full -> drop
+        mov     ah, bl
+        mov     di, [WA_KB_TAIL]
+        mov     [di], ax                ; [tail] = AL (char), [tail+1] = AH (scancode)
+        add     di, 2
+        cmp     di, WA_KB_BUF_END
+        jb      .tail_ok
+        mov     di, WA_KB_BUF
+.tail_ok:
+        mov     [WA_KB_TAIL], di
+        inc     byte [WA_KB_COUNT]
+
+.eoi:
         mov     al, 0x20                ; Master PIC EOI
         out     0x00, al
+
+.done_no_eoi:
+        pop     es
+        pop     ds
+        pop     di
+        pop     si
+        pop     cx
+        pop     bx
         pop     ax
         iret
 
@@ -75,27 +249,21 @@ int12_irq10_fd2:
         xor     ax, ax
         mov     ds, ax
 
-        ; Check uPD765A MSR (port 0xC8) bit 4 (CB: Command Busy).
-        ; - If CB == 1: Read/Write/Format/ReadID result phase is pending; do NOT
-        ;   issue Sense Interrupt Status (main INT 1Bh loop reads the 7 bytes).
-        ; - If CB == 0: Seek / Recalibrate completed; issue Sense Interrupt Status
-        ;   (0x08) to acknowledge the interrupt and store ST0/PCN.
         in      al, 0xC8
-        test    al, 0x10
+        test    al, 0x10                ; CB == 1 -> result phase handled by INT 1Bh
         jnz     .flag_done
 
-        mov     dx, 0x00C8              ; MSR port = 0xC8, Data port = 0xCA
+        mov     dx, 0x00C8
         call    irq_fdc_sense_int
-        mov     [WA_DISK_RESULT + 8], al ; Store ST0 in 640KB result slot
-        mov     [WA_DISK_RESULT + 9], ah ; Store PCN
+        mov     [WA_DISK_RESULT + 8], al
+        mov     [WA_DISK_RESULT + 9], ah
 
 .flag_done:
-        or      byte [WA_DISK_INTL], 0x04 ; Mark 640KB FDC interrupt received
+        or      byte [WA_DISK_INTL], 0x04
 
-        ; Slave PIC EOI (port 0x08); send Master EOI only if Slave ISR == 0
         mov     al, 0x20
         out     0x08, al
-        mov     al, 0x0B                ; Read Slave ISR
+        mov     al, 0x0B
         out     0x08, al
         in      al, 0x08
         or      al, al
@@ -121,23 +289,21 @@ int13_irq11_fd1:
         xor     ax, ax
         mov     ds, ax
 
-        ; Check uPD765A MSR (port 0x90) bit 4 (CB: Command Busy)
         in      al, 0x90
-        test    al, 0x10
+        test    al, 0x10                ; CB == 1 -> result phase handled by INT 1Bh
         jnz     .flag_done
 
-        mov     dx, 0x0090              ; MSR port = 0x90, Data port = 0x92
+        mov     dx, 0x0090
         call    irq_fdc_sense_int
-        mov     [WA_DISK_RESULT + 0], al ; Store ST0 in 1MB result slot
-        mov     [WA_DISK_RESULT + 1], ah ; Store PCN
+        mov     [WA_DISK_RESULT + 0], al
+        mov     [WA_DISK_RESULT + 1], ah
 
 .flag_done:
-        or      byte [WA_DISK_INTL], 0x08 ; Mark 1MB FDC interrupt received
+        or      byte [WA_DISK_INTL], 0x08
 
-        ; Slave PIC EOI + conditional Master EOI
         mov     al, 0x20
         out     0x08, al
-        mov     al, 0x0B                ; Read Slave ISR
+        mov     al, 0x0B
         out     0x08, al
         in      al, 0x08
         or      al, al
@@ -159,9 +325,8 @@ int13_irq11_fd1:
 irq_fdc_sense_int:
         push    bx
         mov     bx, dx
-        add     bx, 2                   ; BX = Data port
+        add     bx, 2
 
-        ; Wait for RQM=1, DIO=0
         mov     cx, 0x2000
 .wait_w:
         in      al, dx
@@ -174,12 +339,11 @@ irq_fdc_sense_int:
         ret
 
 .send_cmd:
-        mov     al, 0x08                ; Sense Interrupt Status
+        mov     al, 0x08
         xchg    dx, bx
         out     dx, al
         xchg    dx, bx
 
-        ; Read ST0
         mov     cx, 0x2000
 .wait_r1:
         in      al, dx
@@ -193,13 +357,12 @@ irq_fdc_sense_int:
 
 .read_st0:
         xchg    dx, bx
-        in      al, dx                  ; AL = ST0
+        in      al, dx
         xchg    dx, bx
         mov     ah, al
-        cmp     al, 0x80                ; Invalid command => no PCN byte follows
+        cmp     al, 0x80
         je      .no_pcn
 
-        ; Read PCN
         mov     cx, 0x2000
 .wait_r2:
         in      al, dx
@@ -214,14 +377,14 @@ irq_fdc_sense_int:
 
 .read_pcn:
         xchg    dx, bx
-        in      al, dx                  ; AL = PCN
+        in      al, dx
         xchg    dx, bx
-        xchg    al, ah                  ; AL = ST0, AH = PCN
+        xchg    al, ah
         pop     bx
         ret
 
 .no_pcn:
-        xor     ah, ah                  ; AL = 0x80, AH = 0
+        xor     ah, ah
         pop     bx
         ret
 

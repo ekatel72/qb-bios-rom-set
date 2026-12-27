@@ -1,0 +1,800 @@
+; =============================================================================
+; QB-BIOS System ROM - CRT, Keyboard & Graphics BIOS (bios/int18_crt_kbd.asm)
+; =============================================================================
+; Assembled into Section 2 (.bios_f800, CS = 0xF800, after LIO reservation).
+;
+; Phase 5 Step 5-2 complete clean-room implementation of INT 18h:
+;   Keyboard:
+;     AH=00h : Wait for key input (blocking, pops from 0000:0502 ring buffer)
+;     AH=01h : Peek key buffer (non-blocking, BH=01h + AX or BH=00h)
+;     AH=02h : Get shift key status (AL = 0000:053A)
+;     AH=03h : Reset keyboard controller & clear buffer/bitmap/shift state
+;     AH=04h : Sense key press group (AL=0..15 -> AH = [0000:052A + AL])
+;     AH=05h : Sense & pop key code (non-blocking, BH=01h + AX or BH=00h)
+;   Text CRT & CG-ROM:
+;     AH=0Ah : Set CRT mode (20/25 lines, 40/80 cols, attr/vline, 8x8/8x16)
+;     AH=0Bh : Sense CRT mode (AL = PRXCRT)
+;     AH=0Ch : Text display ON  (Master GDC START 0x0D)
+;     AH=0Dh : Text display OFF (Master GDC STOP  0x0C)
+;     AH=0Eh : Set single display scroll area (DX = byte offset)
+;     AH=0Fh : Set multiple display scroll areas (BX:CX table)
+;     AH=10h : Set cursor form/blink (AL bit0=noblink, BL=top/height)
+;     AH=11h : Cursor display ON
+;     AH=12h : Cursor display OFF
+;     AH=13h : Set cursor position (DX = TVRAM byte offset -> Master GDC CSRW)
+;     AH=14h : Read CG font glyph (DX=char code -> BX:CX buffer via 0xA1-0xA9)
+;     AH=15h : Write CG-RAM gaiji glyph (BX:CX buffer -> DX via 0xA1-0xA9)
+;     AH=16h : Clear TVRAM (DL=char, DH=attr; strictly protects MSW A3FE0-A3FFF)
+;     AH=17h : BEEP ON  (port 0x37 <- 0x06)
+;     AH=18h : BEEP OFF (port 0x37 <- 0x07)
+;   Graphics (Slave uPD7220 GDC / Palettes):
+;     AH=40h : Graphics display ON  (Slave GDC START 0x0D)
+;     AH=41h : Graphics display OFF (Slave GDC STOP  0x0C)
+;     AH=42h : Set graphics display area/mode (CH)
+;     AH=43h : Set digital 8-color palette (DS:BX -> 0xA8..0xAE)
+;     AH=44h : Set border color (CH -> port 0x6C)
+;     AH=45h-4Ah: Safe graphics compatibility stubs
+;
+; Strictly preserves all non-return caller registers (DS, ES, SI, DI, BP, BX,
+; CX, DX, and unaltered halves of AX).
+; =============================================================================
+
+; Caller register frame at SS:BP (after standard 9 pushes):
+I18_AX                  equ     0
+I18_BX                  equ     2
+I18_CX                  equ     4
+I18_DX                  equ     6
+I18_BP                  equ     8
+I18_ES                  equ     10
+I18_DI                  equ     12
+I18_SI                  equ     14
+I18_DS                  equ     16
+I18_FLAGS               equ     22
+
+; -----------------------------------------------------------------------------
+; INT 18h Dispatcher
+; -----------------------------------------------------------------------------
+int18_handler:
+        push    ds
+        push    si
+        push    di
+        push    es
+        push    bp
+        push    dx
+        push    cx
+        push    bx
+        push    ax
+
+        cld
+        mov     bp, sp
+        xor     ax, ax
+        mov     ds, ax
+
+        mov     al, [bp + I18_AX + 1]   ; Caller AH
+
+        ; --- Keyboard functions (00h..05h) ---
+        cmp     al, 0x00
+        je      i18_kbd_wait
+        cmp     al, 0x01
+        je      i18_kbd_peek
+        cmp     al, 0x02
+        je      i18_kbd_shift
+        cmp     al, 0x03
+        je      i18_kbd_init
+        cmp     al, 0x04
+        je      i18_kbd_sense_grp
+        cmp     al, 0x05
+        je      i18_kbd_poll_pop
+
+        ; --- Text CRT & CG-ROM functions (0Ah..18h) ---
+        cmp     al, 0x0A
+        je      i18_crt_set_mode
+        cmp     al, 0x0B
+        je      i18_crt_get_mode
+        cmp     al, 0x0C
+        je      i18_crt_disp_on
+        cmp     al, 0x0D
+        je      i18_crt_disp_off
+        cmp     al, 0x0E
+        je      i18_crt_single_area
+        cmp     al, 0x0F
+        je      i18_crt_multi_area
+        cmp     al, 0x10
+        je      i18_crt_csr_form
+        cmp     al, 0x11
+        je      i18_crt_csr_on
+        cmp     al, 0x12
+        je      i18_crt_csr_off
+        cmp     al, 0x13
+        je      i18_crt_csr_pos
+        cmp     al, 0x14
+        je      i18_cg_read
+        cmp     al, 0x15
+        je      i18_cg_write
+        cmp     al, 0x16
+        je      i18_tvram_init
+        cmp     al, 0x17
+        je      i18_beep_on
+        cmp     al, 0x18
+        je      i18_beep_off
+
+        ; --- Graphics functions (40h..4Ah) ---
+        cmp     al, 0x40
+        je      i18_gr_disp_on
+        cmp     al, 0x41
+        je      i18_gr_disp_off
+        cmp     al, 0x42
+        je      i18_gr_set_area
+        cmp     al, 0x43
+        je      i18_gr_set_pal
+        cmp     al, 0x44
+        je      i18_gr_set_border
+
+int18_done:
+        pop     ax
+        pop     bx
+        pop     cx
+        pop     dx
+        pop     bp
+        pop     es
+        pop     di
+        pop     si
+        pop     ds
+        iret
+
+; =============================================================================
+; Keyboard Functions (AH = 00h .. 05h)
+; =============================================================================
+
+; AH=00h: Wait for key input (blocking) -> returns AX = (scan << 8) | char
+i18_kbd_wait:
+.wait_loop:
+        cli
+        cmp     byte [WA_KB_COUNT], 0
+        jne     .have_key
+        sti
+        hlt                             ; Sleep cleanly until next IRQ
+        jmp     short .wait_loop
+.have_key:
+        call    i18_kb_pop              ; Returns AX = key word
+        sti
+        mov     [bp + I18_AX], ax
+        jmp     int18_done
+
+; AH=01h: Peek key buffer (non-blocking) -> BH=01h + AX, or BH=00h
+i18_kbd_peek:
+        cli
+        cmp     byte [WA_KB_COUNT], 0
+        je      .empty
+        mov     si, [WA_KB_HEAD]
+        mov     ax, [si]
+        mov     [bp + I18_AX], ax
+        mov     byte [bp + I18_BX + 1], 0x01
+        jmp     int18_done
+.empty:
+        mov     byte [bp + I18_BX + 1], 0x00
+        jmp     int18_done
+
+; AH=02h: Get shift key state -> AL = [0000:053A]
+i18_kbd_shift:
+        mov     al, [WA_KB_SHIFT]
+        mov     [bp + I18_AX], al
+        jmp     int18_done
+
+; AH=03h: Reset keyboard & clear buffer/bitmap/shift state
+i18_kbd_init:
+        cli
+        xor     ax, ax
+        mov     es, ax
+        mov     di, WA_KB_BUF
+        mov     cx, 16
+        rep     stosw
+        mov     word [WA_KB_HEAD], WA_KB_BUF
+        mov     word [WA_KB_TAIL], WA_KB_BUF
+        mov     byte [WA_KB_COUNT], 0
+        mov     di, WA_KB_BITMAP
+        mov     cx, 8
+        rep     stosw
+        mov     byte [WA_KB_SHIFT], 0
+
+        ; Re-initialize keyboard 8251A USART (ports 0x41/0x43)
+        xor     al, al
+        out     0x43, al
+        out     0x5F, al
+        out     0x43, al
+        out     0x5F, al
+        out     0x43, al
+        out     0x5F, al
+        mov     al, 0x40                ; Internal reset
+        out     0x43, al
+        out     0x5F, al
+        mov     al, 0x5E                ; 1 stop, odd parity, 8-bit, 16x
+        out     0x41, al
+        out     0x5F, al
+        mov     al, 0x16                ; ER | RXEN | DTR
+        out     0x43, al
+        out     0x5F, al
+        jmp     int18_done
+
+; AH=04h: Sense key press bitmap group (AL=0..15 -> AH = [0000:052A + AL])
+i18_kbd_sense_grp:
+        xor     bx, bx
+        mov     bl, [bp + I18_AX]
+        and     bl, 0x0F
+        mov     al, [WA_KB_BITMAP + bx]
+        mov     [bp + I18_AX + 1], al
+        jmp     int18_done
+
+; AH=05h: Sense & pop key code (non-blocking) -> BH=01h + AX, or BH=00h
+i18_kbd_poll_pop:
+        cli
+        cmp     byte [WA_KB_COUNT], 0
+        je      .empty
+        call    i18_kb_pop
+        mov     [bp + I18_AX], ax
+        mov     byte [bp + I18_BX + 1], 0x01
+        jmp     int18_done
+.empty:
+        mov     byte [bp + I18_BX + 1], 0x00
+        jmp     int18_done
+
+; Helper: pop 1 word from keyboard ring buffer (caller holds CLI, count > 0)
+i18_kb_pop:
+        mov     si, [WA_KB_HEAD]
+        mov     ax, [si]
+        add     si, 2
+        cmp     si, WA_KB_BUF_END
+        jb      .head_ok
+        mov     si, WA_KB_BUF
+.head_ok:
+        mov     [WA_KB_HEAD], si
+        dec     byte [WA_KB_COUNT]
+        ret
+
+; =============================================================================
+; Text CRT Functions (AH = 0Ah .. 13h, 16h .. 18h)
+; =============================================================================
+
+; AH=0Ah: Set CRT Mode (AL: bit0=20/25 lines, bit1=40/80 cols, bit2=vline/attr, bit3=8x8/8x16)
+i18_crt_set_mode:
+        mov     bl, [bp + I18_AX]       ; Caller AL
+
+        ; Update PRXCRT (0000:054C) preserving bit 6 (24kHz) & bit 1 (disp ON)
+        mov     al, [WA_PRXCRT]
+        and     al, 0x73                ; Keep bits 6,5,4,1,0
+        test    bl, 0x01                ; bit 0 = 1 -> 20 lines
+        jz      .lines_25
+        or      al, 0x80
+.lines_25:
+        test    bl, 0x02                ; bit 1 = 0 -> 80 cols
+        jnz     .cols_40
+        or      al, 0x08
+.cols_40:
+        test    bl, 0x04                ; bit 2 = 0 -> attr mode (1 -> vertical line)
+        jnz     .vline_mode
+        or      al, 0x04
+.vline_mode:
+        mov     [WA_PRXCRT], al
+
+        ; Update Mode FF1 (port 0x68):
+        ;   bit 0 (0x00/0x01): vertical line (0) vs attr/semi-graph (1)
+        mov     al, 0x01
+        test    bl, 0x04
+        jz      .ff1_attr
+        mov     al, 0x00
+.ff1_attr:
+        out     0x68, al
+
+        ;   bit 2 (0x04/0x05): 80 cols (0) vs 40 cols (1)
+        mov     al, 0x04
+        test    bl, 0x02
+        jz      .ff1_80
+        mov     al, 0x05
+.ff1_80:
+        out     0x68, al
+
+        ;   bit 3 (0x06/0x07): 8x8 ANK (0) vs 8x16 ANK (1)
+        mov     al, 0x07
+        test    bl, 0x08
+        jz      .ff1_16
+        mov     al, 0x06
+.ff1_16:
+        out     0x68, al
+
+        ; Update CRTC line height & Master GDC pitch/CSRFORM for 20 vs 25 lines
+        mov     cl, 15                  ; 25 lines @ 24kHz -> 16 dots/char (BL=15, CL=16)
+        test    byte [WA_PRXCRT], 0x40  ; 24 kHz?
+        jnz     .chk_20l
+        mov     cl, 7                   ; 15 kHz -> 8 dots/char (BL=7, CL=8)
+.chk_20l:
+        test    bl, 0x01                ; 20 lines?
+        jz      .prog_crtc
+        cmp     cl, 15
+        jne     .l20_15k
+        mov     cl, 19                  ; 20 lines @ 24kHz -> 20 dots/char
+        jmp     short .prog_crtc
+.l20_15k:
+        mov     cl, 9                   ; 20 lines @ 15kHz -> 10 dots/char
+.prog_crtc:
+        xor     al, al
+        out     0x70, al                ; PL = 0
+        mov     al, cl
+        out     0x72, al                ; BL = lines - 1
+        inc     al
+        out     0x74, al                ; CL = lines
+        mov     [WA_CSR_LR], cl         ; Save lines-per-row for CSRFORM
+
+        ; Master GDC PITCH = 80 words (standard 80-col memory stride)
+        call    i18_gdc_m_wait
+        mov     al, 0x47
+        out     0x62, al
+        mov     al, 80
+        out     0x60, al
+        call    i18_gdc_m_wait
+
+        call    i18_apply_csrform
+        jmp     int18_done
+
+; AH=0Bh: Sense CRT Mode -> AL in INT 18h AH=0Ah/0Bh format:
+;   bit 7 (0x80): 1 = 24 kHz high-res CRT (from PRXCRT bit 6)
+;   bit 3 (0x08): 0 = 8x16 Kanji mode, 1 = 8x8 ANK
+;   bit 2 (0x04): 1 = attribute mode, 0 = vertical line mode (from PRXCRT bit 2)
+;   bit 1 (0x02): 0 = 80 cols, 1 = 40 cols (inverted PRXCRT bit 3)
+;   bit 0 (0x01): 0 = 25 lines, 1 = 20 lines (from PRXCRT bit 7)
+; Example: PRXCRT=0x4F (24kHz, 80col, 25lines, attr) -> AL=0x84.
+i18_crt_get_mode:
+        mov     bl, [WA_PRXCRT]
+        xor     al, al
+        test    bl, 0x40                ; PRXCRT bit 6 -> AL bit 7 (24 kHz)
+        jz      .s_15k
+        or      al, 0x80
+.s_15k:
+        test    bl, 0x04                ; PRXCRT bit 2 -> AL bit 2 (attr)
+        jz      .s_vline
+        or      al, 0x04
+.s_vline:
+        test    bl, 0x08                ; PRXCRT bit 3 (1=80col) -> AL bit 1 (0=80col)
+        jnz     .s_80col
+        or      al, 0x02
+.s_80col:
+        test    bl, 0x80                ; PRXCRT bit 7 (1=20lines) -> AL bit 0 (1=20lines)
+        jz      .s_25l
+        or      al, 0x01
+.s_25l:
+        mov     [bp + I18_AX], al
+        jmp     int18_done
+
+; AH=0Ch: Text display ON
+i18_crt_disp_on:
+        or      byte [WA_PRXCRT], 0x02
+        call    i18_gdc_m_wait
+        mov     al, 0x0D                ; Master GDC START
+        out     0x62, al
+        call    i18_gdc_m_wait
+        jmp     int18_done
+
+; AH=0Dh: Text display OFF
+i18_crt_disp_off:
+        and     byte [WA_PRXCRT], 0xFD
+        call    i18_gdc_m_wait
+        mov     al, 0x0C                ; Master GDC STOP
+        out     0x62, al
+        call    i18_gdc_m_wait
+        jmp     int18_done
+
+; AH=0Eh: Set single display area (DX = TVRAM byte offset)
+i18_crt_single_area:
+        call    i18_gdc_m_wait
+        mov     al, 0x70                ; SCROLL
+        out     0x62, al
+        mov     ax, [bp + I18_DX]
+        shr     ax, 1                   ; Word offset
+        out     0x60, al                ; SAD1 low
+        mov     al, ah
+        out     0x60, al                ; SAD1 high
+        mov     al, 0xF0                ; SL1 low (400 lines = 0x190 -> 0xF0 + 0x1F)
+        out     0x60, al
+        mov     al, 0x1F
+        out     0x60, al
+        call    i18_gdc_m_wait
+        jmp     int18_done
+
+; AH=0Fh: Set multiple display areas (BX:CX -> 4-byte records, max 4 areas)
+i18_crt_multi_area:
+        call    i18_gdc_m_wait
+        mov     al, 0x70                ; SCROLL
+        out     0x62, al
+        mov     es, [bp + I18_BX]
+        mov     si, [bp + I18_CX]
+        mov     cx, 4
+.area_loop:
+        mov     ax, [es:si]             ; Start byte offset
+        shr     ax, 1
+        out     0x60, al
+        mov     al, ah
+        out     0x60, al
+        mov     ax, [es:si + 2]         ; Line count
+        shl     ax, 1
+        shl     ax, 1
+        shl     ax, 1
+        shl     ax, 1                   ; Encode into GDC SL field (bits 4..13)
+        out     0x60, al
+        mov     al, ah
+        or      al, 0x10                ; IM/WD default
+        out     0x60, al
+        add     si, 4
+        loop    .area_loop
+        jmp     int18_done
+
+; AH=10h: Set cursor form (AL bit0: 0=blink, 1=steady; BL: height/start)
+i18_crt_csr_form:
+        mov     al, [bp + I18_AX]       ; AL bit 0: 0=blink, 1=steady
+        and     al, 0x01
+        mov     [WA_CSR_BLINK], al
+        mov     al, [bp + I18_BX]       ; BL: cursor top/height hint
+        mov     [WA_CSR_SHAPE], al
+        call    i18_apply_csrform
+        jmp     int18_done
+
+; AH=11h: Cursor display ON
+i18_crt_csr_on:
+        mov     byte [WA_CSR_DISP], 0x80
+        call    i18_apply_csrform
+        jmp     int18_done
+
+; AH=12h: Cursor display OFF
+i18_crt_csr_off:
+        mov     byte [WA_CSR_DISP], 0x00
+        call    i18_apply_csrform
+        jmp     int18_done
+
+; Helper: Program Master GDC CSRFORM (0x4B) from saved cursor state
+i18_apply_csrform:
+        push    ax
+        push    bx
+        call    i18_gdc_m_wait
+        mov     al, 0x4B                ; CSRFORM
+        out     0x62, al
+
+        ; Byte 0: bit 7 = cursor display ON/OFF, bits 4..0 = LR (lines-1)
+        mov     bl, [WA_CSR_LR]
+        or      bl, bl
+        jnz     .lr_ok
+        mov     bl, 15                  ; Default 16-dot character height
+        test    byte [WA_PRXCRT], 0x40
+        jnz     .lr_ok
+        mov     bl, 7
+.lr_ok:
+        mov     al, bl
+        and     al, 0x1F
+        or      al, [WA_CSR_DISP]
+        out     0x60, al
+
+        ; Byte 1: bits 4..0 = top line (CTOP), bit 5 = non-blink (SC)
+        ;   WA_CSR_SHAPE == 0 => full block (top=0); non-zero => underline near bottom
+        xor     al, al
+        cmp     byte [WA_CSR_SHAPE], 0
+        je      .top_ok
+        mov     al, bl
+        cmp     al, 2
+        jb      .top_ok
+        sub     al, 2                   ; Underline cursor (last 2 scanlines)
+.top_ok:
+        cmp     byte [WA_CSR_BLINK], 0
+        je      .blink_on
+        or      al, 0x20                ; Steady cursor
+.blink_on:
+        out     0x60, al
+
+        ; Byte 2: bits 7..3 = bottom line (CBOT = LR), bits 2..0 = blink rate
+        mov     al, bl
+        shl     al, 1
+        shl     al, 1
+        shl     al, 1
+        or      al, 0x03                ; Standard blink rate
+        out     0x60, al
+        call    i18_gdc_m_wait
+
+        pop     bx
+        pop     ax
+        ret
+
+; AH=13h: Set cursor position (DX = TVRAM byte offset -> Master GDC CSRW)
+i18_crt_csr_pos:
+        call    i18_gdc_m_wait
+        mov     al, 0x49                ; CSRW
+        out     0x62, al
+        mov     ax, [bp + I18_DX]
+        shr     ax, 1                   ; TVRAM word address
+        out     0x60, al
+        mov     al, ah
+        out     0x60, al
+        xor     al, al
+        out     0x60, al
+        call    i18_gdc_m_wait
+        jmp     int18_done
+
+; AH=14h: Read CG font glyph via hardware CG-ROM ports (0xA1, 0xA3, 0xA5, 0xA9)
+; Input : BX:CX = destination buffer, DX = character code:
+;           DH == 0x00: ANK 8x8  -> header [1, 1] + 8 bytes
+;           DH == 0x80: ANK 8x16 -> header [1, 2] + 16 bytes
+;           else      : JIS 16x16 -> header [2, 2] + 32 bytes (L0,R0..L15,R15)
+; Hardware CG port convention on PC-9801:
+;   - Mode FF1 bit 5 = 1 (`OUT 0x68, 0x0B`) enables dot-access to port 0xA9;
+;     restore code-access (`OUT 0x68, 0x0A`) on exit.
+;   - ANK  : port 0xA1 = 0x00, port 0xA3 = ANK code (DL)
+;   - Kanji: port 0xA1 = JIS2 (DL), port 0xA3 = JIS1 - 0x20 (DH - 0x20)
+i18_cg_read:
+        mov     es, [bp + I18_BX]
+        mov     di, [bp + I18_CX]
+        mov     dx, [bp + I18_DX]
+
+        ; Enable CG dot-access mode (Mode FF1 bit 5 = 1)
+        mov     al, 0x0B
+        out     0x68, al
+
+        or      dh, dh
+        jz      .read_ank_8x8
+        cmp     dh, 0x80
+        je      .read_ank_8x16
+        jmp     short .read_kanji
+
+.read_ank_8x8:
+        ; --- ANK 8x8 glyph (DH == 0x00, DL = 0x00..0xFF) ---
+        mov     byte [es:di + 0], 1     ; Width = 1 (8 dots)
+        mov     byte [es:di + 1], 1     ; Height = 1 (8 dots)
+        add     di, 2
+
+        xor     al, al
+        out     0xA1, al                ; High = 0x00 (ANK)
+        mov     al, dl
+        out     0xA3, al                ; ANK code -> port 0xA3
+        mov     al, 0x06                ; Select 8x8 ANK (Mode FF1 bit 3 = 0)
+        out     0x68, al
+
+        xor     cl, cl                  ; Line 0..7
+.ank8_loop:
+        mov     al, cl
+        out     0xA5, al
+        in      al, 0xA9
+        stosb
+        inc     cl
+        cmp     cl, 8
+        jb      .ank8_loop
+        mov     al, 0x07                ; Restore 8x16 ANK (Mode FF1 bit 3 = 1)
+        out     0x68, al
+        jmp     short .cg_read_done
+
+.read_ank_8x16:
+        ; --- ANK 8x16 glyph (DH == 0x80, DL = 0x00..0xFF) ---
+        mov     byte [es:di + 0], 1     ; Width = 1 (8 dots)
+        mov     byte [es:di + 1], 2     ; Height = 2 (16 dots)
+        add     di, 2
+
+        xor     al, al
+        out     0xA1, al                ; High = 0x00 (ANK)
+        mov     al, dl
+        out     0xA3, al                ; ANK code -> port 0xA3
+
+        xor     cl, cl                  ; Line 0..15
+.ank16_loop:
+        mov     al, cl
+        out     0xA5, al
+        in      al, 0xA9
+        stosb
+        inc     cl
+        cmp     cl, 16
+        jb      .ank16_loop
+        jmp     short .cg_read_done
+
+.read_kanji:
+        ; --- JIS Kanji 16x16 glyph (DH = JIS1, DL = JIS2) ---
+        mov     byte [es:di + 0], 2     ; Width = 2 (16 dots)
+        mov     byte [es:di + 1], 2     ; Height = 2 (16 dots)
+        add     di, 2
+
+        mov     al, dl                  ; JIS2 -> port 0xA1
+        out     0xA1, al
+        mov     al, dh
+        sub     al, 0x20                ; JIS1 - 0x20 -> port 0xA3
+        out     0xA3, al
+
+        xor     cl, cl                  ; Line 0..15
+.kanji_loop:
+        mov     al, cl
+        or      al, 0x20                ; bit 5 = 1: Left half (8 dots)
+        out     0xA5, al
+        in      al, 0xA9
+        stosb
+        mov     al, cl                  ; bit 5 = 0: Right half (8 dots)
+        out     0xA5, al
+        in      al, 0xA9
+        stosb
+        inc     cl
+        cmp     cl, 16
+        jb      .kanji_loop
+
+.cg_read_done:
+        mov     al, 0x0A                ; Restore KAC code-access mode (bit 5 = 0)
+        out     0x68, al
+        jmp     int18_done
+
+; AH=15h: Write CG-RAM gaiji glyph via hardware ports (0xA1, 0xA3, 0xA5, 0xA9)
+; Input : BX:CX = source buffer ([width, height, 32B]), DX = JIS gaiji code
+i18_cg_write:
+        mov     es, [bp + I18_BX]
+        mov     si, [bp + I18_CX]
+        mov     dx, [bp + I18_DX]
+
+        mov     al, 0x0B                ; Enable CG dot-access mode (bit 5 = 1)
+        out     0x68, al
+
+        mov     al, dl                  ; JIS2 -> port 0xA1
+        out     0xA1, al
+        mov     al, dh
+        sub     al, 0x20                ; JIS1 - 0x20 -> port 0xA3
+        out     0xA3, al
+
+        add     si, 2                   ; Skip [width, height] header
+        xor     cl, cl
+.gaiji_loop:
+        mov     al, cl
+        or      al, 0x20                ; Left half
+        out     0xA5, al
+        mov     al, [es:si]
+        inc     si
+        out     0xA9, al
+
+        mov     al, cl                  ; Right half
+        out     0xA5, al
+        mov     al, [es:si]
+        inc     si
+        out     0xA9, al
+
+        inc     cl
+        cmp     cl, 16
+        jb      .gaiji_loop
+
+        mov     al, 0x0A                ; Restore KAC code-access mode
+        out     0x68, al
+        jmp     int18_done
+
+; AH=16h: Initialize Text VRAM (DL = char, DH = attr; protects MSW A3FE0-A3FFF!)
+i18_tvram_init:
+        mov     ax, SEG_TVRAM
+        mov     es, ax
+
+        ; Fill text character plane (A000:0000..1FFF = 4096 words)
+        xor     di, di
+        xor     ah, ah
+        mov     al, [bp + I18_DX]       ; DL = char
+        mov     cx, 0x1000
+        rep     stosw
+
+        ; Fill text attribute plane (A000:2000..3FDF = 4080 words, stopping at 3FE0h!)
+        mov     di, 0x2000
+        xor     ah, ah
+        mov     al, [bp + I18_DX + 1]   ; DH = attr
+        mov     cx, 0x0FF0
+        rep     stosw
+        jmp     int18_done
+
+; AH=17h: BEEP ON
+i18_beep_on:
+        mov     al, 0x06                ; System Port C bit 3 = 0 (unmute)
+        out     0x37, al
+        jmp     int18_done
+
+; AH=18h: BEEP OFF
+i18_beep_off:
+        mov     al, 0x07                ; System Port C bit 3 = 1 (mute)
+        out     0x37, al
+        jmp     int18_done
+
+; =============================================================================
+; Graphics Functions (AH = 40h .. 44h)
+; =============================================================================
+
+; AH=40h: Graphics display ON
+i18_gr_disp_on:
+        call    i18_gdc_s_wait
+        mov     al, 0x0D                ; Slave GDC START
+        out     0xA2, al
+        call    i18_gdc_s_wait
+        jmp     int18_done
+
+; AH=41h: Graphics display OFF
+i18_gr_disp_off:
+        call    i18_gdc_s_wait
+        mov     al, 0x0C                ; Slave GDC STOP
+        out     0xA2, al
+        call    i18_gdc_s_wait
+        jmp     int18_done
+
+; AH=42h: Set graphics display area/mode (CH)
+;   CH bits 7..6: 00=200L mono, 01=200L lower, 10=200L upper, 11=400L color
+;   CH bit 5    : 0=color, 1=mono
+;   CH bit 4    : 0=bank 0, 1=bank 1
+i18_gr_set_area:
+        mov     bl, [bp + I18_CX + 1]   ; Caller CH
+        mov     [WA_PRXDUPD], bl
+
+        ; Display bank select (port 0xA4): bit 4 of CH -> bit 0 of port 0xA4
+        xor     al, al
+        test    bl, 0x10
+        jz      .bank0
+        mov     al, 0x01
+.bank0:
+        out     0xA4, al
+
+        ; Color (0x02) vs Monochrome (0x03) on Mode FF1 (port 0x68 bit 1)
+        mov     al, 0x02                ; Color
+        test    bl, 0x20
+        jz      .color_ok
+        mov     al, 0x03                ; Monochrome
+.color_ok:
+        out     0x68, al
+
+        ; 400-line (CH bits 7..6 == 0xC0) vs 200-line mode on Mode FF1 bit 4 (0x08/0x09)
+        mov     al, bl
+        and     al, 0xC0
+        cmp     al, 0xC0
+        jne     .mode_200
+        mov     al, 0x09                ; 400-line (non-interleaved)
+        out     0x68, al
+        jmp     int18_done
+.mode_200:
+        mov     al, 0x08                ; 200-line
+        out     0x68, al
+        jmp     int18_done
+
+; AH=43h: Set digital 8-color palette (DS:BX -> 4 bytes for 0xA8, 0xAA, 0xAC, 0xAE)
+i18_gr_set_pal:
+        mov     es, [bp + I18_DS]       ; Caller DS
+        mov     si, [bp + I18_BX]       ; Caller BX
+        mov     al, [es:si + 0]
+        out     0xA8, al
+        mov     al, [es:si + 1]
+        out     0xAA, al
+        mov     al, [es:si + 2]
+        out     0xAC, al
+        mov     al, [es:si + 3]
+        out     0xAE, al
+        jmp     int18_done
+
+; AH=44h: Set border color (CH -> port 0x6C)
+i18_gr_set_border:
+        mov     al, [bp + I18_CX + 1]
+        out     0x6C, al
+        jmp     int18_done
+
+; =============================================================================
+; GDC FIFO Wait Helpers (Bounded to prevent deadlock)
+; =============================================================================
+i18_gdc_m_wait:
+        push    ax
+        push    cx
+        mov     cx, 256
+.loop:
+        in      al, 0x60
+        test    al, 0x04                ; FIFO empty
+        jnz     .done
+        loop    .loop
+.done:
+        pop     cx
+        pop     ax
+        ret
+
+i18_gdc_s_wait:
+        push    ax
+        push    cx
+        mov     cx, 256
+.loop:
+        in      al, 0xA0
+        test    al, 0x04                ; FIFO empty
+        jnz     .done
+        loop    .loop
+.done:
+        pop     cx
+        pop     ax
+        ret

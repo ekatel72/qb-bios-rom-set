@@ -96,6 +96,11 @@ WA_DISK_SASI_INT        equ     0x055F  ; SASI interrupt completion flag
 WA_DISK_RESULT          equ     0x0564  ; FDC result buffer (1MB: 0564, 640K: 056C)
 WA_DISK_BOOT            equ     0x0584  ; Boot device code (0x90/0x70/0x80/...)
 WA_TIMER_CNT            equ     0x058A  ; Interval timer countdown word
+WA_TIMER_RELOAD         equ     0x058C  ; Continuous interval timer reload word
+WA_CSR_DISP             equ     0x0590  ; Cursor display bit (0x80=ON, 0x00=OFF)
+WA_CSR_BLINK            equ     0x0591  ; Cursor blink mode (0=blink, 1=steady)
+WA_CSR_SHAPE            equ     0x0592  ; Cursor shape hint (0=block, non-zero=underline)
+WA_CSR_LR               equ     0x0593  ; Character cell height - 1 (15 / 7 / 19)
 WA_KEY_TBL_PTR          equ     0x05C6  ; Far pointer to key table (FD80:0E00)
 WA_F2DD_PTR             equ     0x05CC  ; Far pointer to 2DD param table (FD80:1AD7)
 WA_F2HD_PTR             equ     0x05F8  ; Far pointer to 2HD param table (FD80:1AAF)
@@ -115,7 +120,6 @@ bios_f800_start:
 %include "int1b_disk.asm"
 %include "ext_rom_scan.asm"
 %include "boot.asm"
-%include "int_stubs.asm"
 
 ; Pad up to LIO compatibility table at F800:1950 (physical 0xF9950)
 %if ($ - $$) > OFF_LIO_TABLE
@@ -131,6 +135,13 @@ lio_compat_entry:
         nop
         nop
         %endrep
+
+; Phase 5 BIOS INT implementations placed in the 16 KB space after LIO (F800:1980..57FF)
+%include "int18_crt_kbd.asm"
+%include "int1c_rtc_timer.asm"
+%include "int19_rs232.asm"
+%include "int1a_prt_cmt.asm"
+%include "int1f_ext.asm"
 
 ; Pad remainder of .bios_f800 (22 KB total) with 0xFF
 %if ($ - $$) > BIOS_F800_SIZE

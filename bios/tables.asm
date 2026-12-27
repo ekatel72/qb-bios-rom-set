@@ -41,8 +41,8 @@ key_trans_table:
         ; 0x20..0x2F: f..l, ;, :, ], z..n
         db      'f',  'g',  'h',  'j',  'k',  'l',  ';',  ':'
         db      ']',  'z',  'x',  'c',  'v',  'b',  'n',  'm'
-        ; 0x30..0x3F: , . / _ SPC XFER ROLLUP ROLLDN INS DEL UP LEFT RIGHT DOWN HOME HELP
-        db      ',',  '.',  '/',  0x00, ' ',  0x00, 0x00, 0x00
+        ; 0x30..0x3F: , . / \ SPC XFER ROLLUP ROLLDN INS DEL UP LEFT RIGHT DOWN HOME HELP
+        db      ',',  '.',  '/',  '\',  ' ',  0x00, 0x00, 0x00
         db      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
         ; 0x40..0x4F: Numpad (-, /, 7, 8, 9, *, 4, 5, 6, +, 1, 2, 3, =, 0, ,)
         db      '-',  '/',  '7',  '8',  '9',  '*',  '4',  '5'

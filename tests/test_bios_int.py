@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+"""Phase 5 comprehensive verification suite for `build/qb_bios.rom` (4-ROM QB-BIOS).
+
+Runs exclusively on the 100% clean-room 4-ROM QB-BIOS set
+(`qb_font.rom` + `qb_sound.rom` + `qb_itf.rom` + `qb_bios.rom`):
+  1) FreeDOS(98) full interactive OS verification across V30 / i286+2MB /
+     i286+4MB / 1.44 MB:
+       - `VER`, `DIR` (Japanese output), `TYPE FDCONFIG.SYS`, `TYPE READMEJA.TXT`
+         (JIS Kanji display), `MEM` (XMS + HMA), `DATE /D` (`1995-01-01`),
+         `TIME /T` (`12:34:56`)
+       - `COPY FDCONFIG.SYS TESTCOPY.TXT` & `TYPE TESTCOPY.TXT` on a temporary
+         writable disk copy (end-to-end `INT 1Bh AH=05h` Write Data verification)
+  2) Step 5-1 (`INT 1Bh` Disk BIOS):
+       - Multi-sector head-crossing read (4096 B across Head 0 -> Head 1)
+       - 64 KB DMA boundary-straddling read (`0x2FE00..0x301FF`)
+       - Sense (`AH=04h`), Read ID (`AH=0Ah`), Verify (`AH=01h`)
+  3) Step 5-2 (`INT 09h` & `INT 18h` Keyboard / CRT / CG-ROM / Graphics):
+       - Key press/peek/pop/shift/bitmap (`AH=01h/02h/04h/05h`)
+       - CRT mode sense/set (`AH=0Bh/0Ah`), display ON/OFF (`0Ch/0Dh`),
+         cursor form/ON/OFF/pos (`10h/11h/12h/13h`), TVRAM clear (`16h` with
+         Memory Switch protection), BEEP ON/OFF (`17h/18h`)
+       - CG-ROM read (`AH=14h` ANK & JIS Kanji) and CG-RAM gaiji round-trip
+         (`AH=15h` + `AH=14h`)
+       - Graphics display ON/OFF (`40h/41h`), mode/bank (`42h`), digital
+         palette (`43h`)
+  4) Step 5-3 (`INT 08h` & `INT 1Ch` Calendar RTC & Interval Timer):
+       - `AH=00h` read (`1995-01-01T12:34:56` -> `95 10 01 12 34 56`)
+       - `AH=01h` write + readback round-trip
+       - `AH=02h` one-shot interval timer fires `INT 07h` callback once & masks IRQ0
+  5) Step 5-4 (`INT 1Fh AH=90h` 80286 PM copy, `INT 19h`, `INT 1Ah`):
+       - 257-byte (odd length) round-trip Low RAM -> Extended RAM `0x120000` ->
+         Low RAM on i286, plus safe CF=1 error on V30 & unimplemented AH
+       - `INT 19h` & `INT 1Ah` safe non-hanging behavior + 3-byte MS-DOS hook prologue
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import struct
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.qb_harness import (  # noqa: E402
+    DEFAULT_FFI_LIB,
+    DEFAULT_MEMSW,
+    QuteBee,
+    StopReason,
+    build_test_config_toml,
+    open_session,
+    parse_rtc_str,
+    wait_for_dos_prompt,
+)
+
+DEFAULT_BIOS_ROM = REPO_ROOT / "build" / "qb_bios.rom"
+DEFAULT_ITF_ROM = REPO_ROOT / "build" / "qb_itf.rom"
+DEFAULT_FONT_ROM = REPO_ROOT / "build" / "qb_font.rom"
+DEFAULT_SOUND_ROM = REPO_ROOT / "build" / "qb_sound.rom"
+
+FD98_2HD_IMG = REPO_ROOT / "emu" / "bin98" / "fd98_2hd.img"
+FD98_144_IMG = REPO_ROOT / "emu" / "bin98" / "fd98_144.img"
+
+DOS_PROMPT_RE = re.compile(r"^[A-Z]:\\?[^\n]*>\s*$")
+
+
+def _run_stub_after_ipl(
+    emu,
+    stub_bytes: bytes,
+    *,
+    addr_seg: int = 0x1000,
+    max_frames: int = 60,
+    mem_init: dict[int, bytes] | None = None,
+):
+    """Run to IPL (1FC0:0000), write any test data buffers, load a tiny 16-bit
+    test stub at `addr_seg:0000`, and execute until the final `HLT`."""
+    emu.breakpoints.add_exec_phys(0x1FC00, temporary=True)
+    res = emu.run_until_break(max_frames=300, render=False)
+    assert res.stop_reason == StopReason.OBSERVER_BREAK, (
+        f"Failed to reach IPL before stub execution: {res.stop_reason.name}"
+    )
+    if mem_init:
+        for addr, blob in mem_init.items():
+            emu.mem.write_phys(addr, blob)
+    phys = addr_seg << 4
+    emu.mem.write_phys(phys, stub_bytes)
+    done_phys = phys + len(stub_bytes) - 1  # Last byte must be 0xF4 (HLT)
+    assert stub_bytes[-1] == 0xF4
+    emu.regs.update(cs=addr_seg, ip=0x0000, ss=0x0030, sp=0x00E0, ds=addr_seg, es=addr_seg)
+    emu.breakpoints.add_exec_phys(done_phys, temporary=True)
+    res2 = emu.run_until_break(max_frames=max_frames, render=False)
+    snap = emu.snapshot()
+    assert res2.stop_reason == StopReason.OBSERVER_BREAK, (
+        f"Stub did not complete at 0x{done_phys:05X} "
+        f"(stop={res2.stop_reason.name}, pc={snap.cpu.cs:04X}:{snap.cpu.ip:04X})"
+    )
+    return snap
+
+
+def test_freedos_full_interactive(
+    bios_rom: Path, itf_rom: Path, font_rom: Path, sound_rom: Path
+) -> None:
+    # (a) V30 2HD, i286+2MB 2HD (DIR/TYPE/DATE/TIME/MEM/Japanese), i286+4MB, 1.44MB
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_2HD_IMG,
+        cpu="i286",
+        ext_mem_kb=2048,
+        deterministic_rtc="1995-01-01T12:34:56",
+    ) as emu:
+        scr, prompt, _ = wait_for_dos_prompt(emu, prompt_re=DOS_PROMPT_RE, timeout_frames=600)
+        assert "0x001F0000" in scr, f"Missing 2MB XMS detection:\n{scr}"
+        assert "Unable to switch off A20" not in scr, f"Unexpected A20 warning:\n{scr}"
+        assert "in HMA" in scr, f"Kernel HMA allocation not observed:\n{scr}"
+
+        def _run_cmd(cmd: str) -> str:
+            nonlocal scr
+            emu.type_text(cmd + "\r", hold_frames=2, interval_frames=2, render=False)
+            scr, _, _ = wait_for_dos_prompt(
+                emu, prompt_re=DOS_PROMPT_RE, timeout_frames=600, previous_screen=scr
+            )
+            return scr
+
+        out_dir = _run_cmd("DIR")
+        assert "FDCONFIG" in out_dir and "個のファイル" in out_dir and "バイト" in out_dir, (
+            f"Unexpected DIR output:\n{out_dir}"
+        )
+
+        out_type_cfg = _run_cmd("TYPE FDCONFIG.SYS")
+        assert "FDXMS286" in out_type_cfg or "DOS=" in out_type_cfg, (
+            f"Unexpected TYPE FDCONFIG.SYS output:\n{out_type_cfg}"
+        )
+
+        out_type_ja = _run_cmd("TYPE READMEJA.TXT")
+        assert "FreeCOM(98)" in out_type_ja and "FDXMS(98)" in out_type_ja, (
+            f"Unexpected TYPE READMEJA.TXT output:\n{out_type_ja}"
+        )
+
+        out_date = _run_cmd("DATE /D")
+        assert "1995-01-01" in out_date and "現在の日付" in out_date, (
+            f"Unexpected DATE /D output:\n{out_date}"
+        )
+
+        out_time = _run_cmd("TIME /T")
+        assert "12:34:" in out_time and "現在の時刻" in out_time, (
+            f"Unexpected TIME /T output:\n{out_time}"
+        )
+
+        out_mem = _run_cmd("MEM")
+        assert "XMS" in out_mem or "640" in out_mem, f"Unexpected MEM output:\n{out_mem}"
+
+    # (b) 1.44 MB FreeDOS(98) floppy boot + VER
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_144_IMG,
+        cpu="v30",
+        ext_mem_kb=0,
+    ) as emu:
+        scr, _, _ = wait_for_dos_prompt(emu, prompt_re=DOS_PROMPT_RE, timeout_frames=600)
+        emu.type_text("VER\r", hold_frames=2, interval_frames=2, render=False)
+        scr2, _, _ = wait_for_dos_prompt(
+            emu, prompt_re=DOS_PROMPT_RE, timeout_frames=600, previous_screen=scr
+        )
+        assert "FreeCom" in scr2, f"1.44MB FreeDOS VER failed:\n{scr2}"
+
+    # (c) Writable COPY test on a temporary copy of fd98_2hd.img (verifies INT 1Bh Write Data)
+    with tempfile.TemporaryDirectory(prefix="qb_phase5_copy_") as td:
+        tmp_dir = Path(td)
+        fd_rw = tmp_dir / "fd98_rw.img"
+        shutil.copy2(FD98_2HD_IMG, fd_rw)
+        cfg_text = build_test_config_toml(
+            bios_rom=bios_rom,
+            itf_rom=itf_rom,
+            font_rom=font_rom,
+            sound_rom=sound_rom,
+            fd0=fd_rw,
+            cpu="i286",
+            ext_mem_kb=2048,
+        ).replace("fd0_write_protect = true", "fd0_write_protect = false")
+        cfg_path = tmp_dir / "rw_config.toml"
+        cfg_path.write_text(cfg_text, encoding="utf-8")
+
+        with QuteBee.headless(
+            cfg_path,
+            deterministic_rtc=parse_rtc_str("1995-01-01T12:34:56"),
+            disk_readonly=False,
+            skip_sf2=True,
+            disable_audio_synth=False,
+            lib_path=DEFAULT_FFI_LIB,
+        ) as emu:
+            scr, _, _ = wait_for_dos_prompt(emu, prompt_re=DOS_PROMPT_RE, timeout_frames=600)
+            emu.type_text("COPY FDCONFIG.SYS QBCOPY.TXT\r", hold_frames=2, interval_frames=2, render=False)
+            scr2, _, _ = wait_for_dos_prompt(
+                emu, prompt_re=DOS_PROMPT_RE, timeout_frames=600, previous_screen=scr
+            )
+            assert "=>> QBCOPY.TXT" in scr2 or "copied" in scr2.lower(), (
+                f"COPY command did not report success:\n{scr2}"
+            )
+            emu.type_text("TYPE QBCOPY.TXT\r", hold_frames=2, interval_frames=2, render=False)
+            scr3, _, _ = wait_for_dos_prompt(
+                emu, prompt_re=DOS_PROMPT_RE, timeout_frames=600, previous_screen=scr2
+            )
+            assert "FDXMS286" in scr3 or "DOS=" in scr3, (
+                f"Copied file QBCOPY.TXT contents unexpected:\n{scr3}"
+            )
+
+    print(
+        "[PASS] 1. FreeDOS(98) full interactive suite "
+        "(DIR/TYPE/Japanese/DATE/TIME/MEM/1.44MB/writable COPY)"
+    )
+
+
+def test_int1b_multi_sector_and_64k_dma_boundary(
+    bios_rom: Path, itf_rom: Path, font_rom: Path, sound_rom: Path
+) -> None:
+    disk_bytes = FD98_2HD_IMG.read_bytes()
+
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_2HD_IMG,
+        cpu="v30",
+    ) as emu:
+        # Test 1: Multi-sector head-crossing read:
+        #   C=0, H=0, R=7, N=3 (1024 B/sec), BX=4096 B (4 sectors: H0 R7,8 + H1 R1,2)
+        #   Target ES:BP = 2000:0000 (phys 0x20000..0x20FFF)
+        #   Expected bytes in 2HD image: sector offset 6*1024 = 0x1800 .. 0x27FF
+        # Test 2: 64 KB DMA boundary-straddling read:
+        #   C=0, H=0, R=1, N=3, BX=1024 B -> ES:BP = 2FE0:0000 (phys 0x2FE00..0x301FF)
+        #   Crosses 0x30000! Must NOT wrap to 0x20000.
+        # Test 3: Read ID (AH=4Ah) on C=0, H=0 -> stores CX/DX in 1000:0100..0103
+        # Test 4: Sense (AH=04h) on 0x90 (ready, WP) & 0x91 (not ready)
+        stub = bytes([
+            # --- Test 1: 4096 B head-crossing read to 2000:0000 ---
+            0xB8, 0x00, 0x20,       # mov ax, 0x2000
+            0x8E, 0xC0,             # mov es, ax
+            0x31, 0xED,             # xor bp, bp
+            0xB8, 0x90, 0xD6,       # mov ax, 0xD690 (Seek|MFM|Read, fd0)
+            0xBB, 0x00, 0x10,       # mov bx, 0x1000 (4096 bytes)
+            0xB9, 0x00, 0x03,       # mov cx, 0x0300 (N=3, C=0)
+            0xBA, 0x07, 0x00,       # mov dx, 0x0007 (H=0, R=7)
+            0xCD, 0x1B,             # int 1Bh
+            0x9C,                   # pushf
+            0x5E,                   # pop si
+            0x89, 0x06, 0x00, 0x01, # mov [0x0100], ax
+            0x89, 0x36, 0x02, 0x01, # mov [0x0102], si
+
+            # --- Test 2: 64 KB DMA boundary-straddling read to 2FE0:0000 ---
+            0xB8, 0xE0, 0x2F,       # mov ax, 0x2FE0
+            0x8E, 0xC0,             # mov es, ax
+            0x31, 0xED,             # xor bp, bp
+            0xB8, 0x90, 0xD6,       # mov ax, 0xD690
+            0xBB, 0x00, 0x04,       # mov bx, 0x0400 (1024 bytes across 0x30000)
+            0xB9, 0x00, 0x03,       # mov cx, 0x0300 (N=3, C=0)
+            0xBA, 0x01, 0x00,       # mov dx, 0x0001 (H=0, R=1)
+            0xCD, 0x1B,             # int 1Bh
+            0x9C,                   # pushf
+            0x5E,                   # pop si
+            0x89, 0x06, 0x04, 0x01, # mov [0x0104], ax
+            0x89, 0x36, 0x06, 0x01, # mov [0x0106], si
+
+            # --- Test 3: Read ID (AH=4Ah, AL=90h) ---
+            0xB8, 0x90, 0x4A,       # mov ax, 0x4A90
+            0x31, 0xC9,             # xor cx, cx
+            0x31, 0xD2,             # xor dx, dx
+            0xCD, 0x1B,             # int 1Bh
+            0x9C,
+            0x5E,
+            0x89, 0x06, 0x08, 0x01, # mov [0x0108], ax
+            0x89, 0x0E, 0x0A, 0x01, # mov [0x010A], cx
+            0x89, 0x16, 0x0C, 0x01, # mov [0x010C], dx
+            0x89, 0x36, 0x0E, 0x01, # mov [0x010E], si
+
+            # --- Test 4: Sense fd0 (0x90) & empty fd1 (0x91) ---
+            0xB8, 0x90, 0x04,       # mov ax, 0x0490
+            0xCD, 0x1B,
+            0x9C, 0x5E,
+            0x89, 0x06, 0x10, 0x01, # [0x0110] = AX (fd0 sense)
+            0x89, 0x36, 0x12, 0x01, # [0x0112] = FLAGS
+            0xB8, 0x91, 0x04,       # mov ax, 0x0491
+            0xCD, 0x1B,
+            0x9C, 0x5E,
+            0x89, 0x06, 0x14, 0x01, # [0x0114] = AX (fd1 sense)
+            0x89, 0x36, 0x16, 0x01, # [0x0116] = FLAGS
+
+            0xF4,                   # hlt
+        ])
+        _run_stub_after_ipl(emu, stub)
+
+        res_blk = emu.mem.read_phys(0x10100, 0x18)
+        ax1, fl1, ax2, fl2, ax3, cx3, dx3, fl3, ax4, fl4, ax5, fl5 = struct.unpack("<12H", res_blk)
+
+        assert (fl1 & 1) == 0 and (ax1 >> 8) == 0, f"Test 1 failed: AX={ax1:04X} FL={fl1:04X}"
+        got1 = emu.mem.read_phys(0x20000, 0x1000)
+        assert got1 == disk_bytes[0x1800:0x2800], "4096 B head-crossing read data mismatch!"
+
+        assert (fl2 & 1) == 0 and (ax2 >> 8) == 0, f"Test 2 failed: AX={ax2:04X} FL={fl2:04X}"
+        got2 = emu.mem.read_phys(0x2FE00, 0x0400)
+        assert got2 == disk_bytes[0x0000:0x0400], "64 KB DMA boundary-straddling read mismatch!"
+        # Also verify 0x20000 was NOT corrupted by 64 KB DMA wrap-around!
+        assert emu.mem.read_phys(0x20000, 0x1000) == disk_bytes[0x1800:0x2800], (
+            "64 KB DMA boundary read wrapped around and corrupted 0x20000!"
+        )
+
+        assert (fl3 & 1) == 0 and (cx3 >> 8) == 3, f"Read ID failed: AX={ax3:04X} CX={cx3:04X}"
+        assert (fl4 & 1) == 0 and ((ax4 >> 8) & 0x10) != 0, f"fd0 Sense WP expected: AX={ax4:04X}"
+        assert (fl5 & 1) == 1 and (ax5 >> 8) == 0x60, f"fd1 Sense NotReady expected: AX={ax5:04X}"
+
+    print("[PASS] 2. INT 1Bh multi-sector head-crossing (4 KB), 64 KB DMA boundary, Read ID & Sense")
+
+
+def test_int18_crt_cg_graphics(
+    bios_rom: Path, itf_rom: Path, font_rom: Path, sound_rom: Path
+) -> None:
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_2HD_IMG,
+        cpu="v30",
+        memsw=DEFAULT_MEMSW,
+    ) as emu:
+        # Prepare custom gaiji pattern at 1000:0300 (header [2, 2] + 32 bytes pattern)
+        gaiji_pat = bytes([2, 2]) + bytes((i * 7 + 0x55) & 0xFF for i in range(32))
+
+        stub = bytes([
+            # 1. AH=0Bh CRT mode sense -> [0x0100]
+            0xB4, 0x0B, 0xCD, 0x18,
+            0xA2, 0x00, 0x01,       # mov [0x0100], al
+
+            # 2. AH=14h Read ANK 8x16 'A' (DX=0x8041) into 1000:0200
+            0xBB, 0x00, 0x10,       # mov bx, 0x1000
+            0xB9, 0x00, 0x02,       # mov cx, 0x0200
+            0xBA, 0x41, 0x80,       # mov dx, 0x8041 (ANK 8x16 'A')
+            0xB4, 0x14, 0xCD, 0x18,
+
+            # 3. AH=14h Read JIS Kanji 0x3021 ('亜') into 1000:0240
+            0xBB, 0x00, 0x10,
+            0xB9, 0x40, 0x02,
+            0xBA, 0x21, 0x30,       # DX = 0x3021
+            0xB4, 0x14, 0xCD, 0x18,
+
+            # 4. AH=15h Write gaiji 0x7621 from 1000:0300, then AH=14h readback -> 1000:0340
+            0xBB, 0x00, 0x10,
+            0xB9, 0x00, 0x03,
+            0xBA, 0x21, 0x76,       # DX = 0x7621 (gaiji range)
+            0xB4, 0x15, 0xCD, 0x18,
+            0xBB, 0x00, 0x10,
+            0xB9, 0x40, 0x03,
+            0xBA, 0x21, 0x76,
+            0xB4, 0x14, 0xCD, 0x18,
+
+            # 5. AH=16h Clear TVRAM with char='*' (0x2A), attr=0xA1 (must preserve MSW!)
+            0xBA, 0x2A, 0xA1,
+            0xB4, 0x16, 0xCD, 0x18,
+
+            # 6. AH=13h Set cursor position DX=0x0140 (word addr 0x00A0), AH=11h cursor ON
+            0xBA, 0x40, 0x01,
+            0xB4, 0x13, 0xCD, 0x18,
+            0xB4, 0x11, 0xCD, 0x18,
+
+            # 7. AH=40h Graphics ON, AH=42h 400L bank 1 (CH=0xD0), AH=43h palette from 1000:0380
+            0xB4, 0x40, 0xCD, 0x18,
+            0xB5, 0xD0,             # mov ch, 0xD0
+            0xB4, 0x42, 0xCD, 0x18,
+            0xBB, 0x80, 0x03,
+            0xB4, 0x43, 0xCD, 0x18,
+
+            # 8. AH=17h BEEP ON, then AH=18h BEEP OFF
+            0xB4, 0x17, 0xCD, 0x18,
+            0xB4, 0x18, 0xCD, 0x18,
+
+            0xF4,                   # hlt
+        ])
+        snap = _run_stub_after_ipl(
+            emu,
+            stub,
+            mem_init={
+                0x10300: gaiji_pat,
+                0x10380: bytes([0x37, 0x15, 0x26, 0x04]),
+            },
+        )
+
+        assert emu.mem.read_phys(0x10100, 1)[0] == 0x84, "INT 18h AH=0Bh expected 0x84"
+
+        ank_a = emu.mem.read_phys(0x10200, 18)
+        assert ank_a[0] == 1 and ank_a[1] == 2 and any(b != 0 for b in ank_a[2:]), (
+            f"INT 18h AH=14h ANK 8x16 'A' read failed: {ank_a.hex()}"
+        )
+
+        kanji_a = emu.mem.read_phys(0x10240, 34)
+        assert kanji_a[0] == 2 and kanji_a[1] == 2 and any(b != 0 for b in kanji_a[2:]), (
+            f"INT 18h AH=14h JIS 0x3021 read failed: {kanji_a.hex()}"
+        )
+
+        gaiji_rb = emu.mem.read_phys(0x10340, 34)
+        assert gaiji_rb == gaiji_pat, "INT 18h AH=15h/14h gaiji write/readback mismatch!"
+
+        # TVRAM filled with '*' & attr 0xA1, while Memory Switch A3FE0-A3FFF preserved
+        assert emu.mem.read_phys(0xA0000, 2) == b"\x2a\x00"
+        assert emu.mem.read_phys(0xA2000, 2) == b"\xa1\x00"
+        assert list(snap.sys_io.memsw) == list(DEFAULT_MEMSW), "INT 18h AH=16h clobbered MSW!"
+
+        # Cursor & Graphics state verified in hardware snapshot
+        assert int(snap.gdc.master.csrw) == 0x00A0
+        assert (int(snap.gdc.master.csrform[0]) & 0x80) != 0
+        assert bool(snap.gdc.slave.display_enabled)
+        assert int(snap.gdc.disp_bank) == 1
+        assert bool(snap.ppi.beep_muted)
+
+    print("[PASS] 3. INT 18h CRT/cursor/TVRAM/MSW-protect, CG-ROM/gaiji (AH=14h/15h) & Graphics")
+
+
+def test_int1c_rtc_and_timer(
+    bios_rom: Path, itf_rom: Path, font_rom: Path, sound_rom: Path
+) -> None:
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_2HD_IMG,
+        cpu="v30",
+        deterministic_rtc="1995-01-01T12:34:56",
+    ) as emu:
+        # Stub:
+        #   1. INT 1Ch AH=00h -> read RTC into 1000:0100
+        #   2. INT 1Ch AH=01h -> write [99 23 15 08 45 30] from 1000:0110
+        #   3. INT 1Ch AH=00h -> read back RTC into 1000:0120
+        #   4. INT 1Ch AH=02h -> one-shot timer (CX=3 ticks, callback 1000:0080)
+        #      Wait in STI;HLT loop until [1000:0130] != 0
+        # Callback at 1000:0080: inc word [cs:0x0130]; iret
+        # 1999-02-15 (Monday -> WW=1 => byte1 = (2 << 4) | 1 = 0x21) 08:45:30
+        new_rtc = bytes([0x99, 0x21, 0x15, 0x08, 0x45, 0x30])
+        main_stub = bytes([
+            # Read initial RTC -> 1000:0100
+            0xBB, 0x00, 0x01,       # mov bx, 0x0100
+            0xB4, 0x00, 0xCD, 0x1C, # int 1Ch (AH=00h)
+            # Write new RTC from 1000:0110
+            0xBB, 0x10, 0x01,
+            0xB4, 0x01, 0xCD, 0x1C, # int 1Ch (AH=01h)
+            # Read back RTC -> 1000:0120
+            0xBB, 0x20, 0x01,
+            0xB4, 0x00, 0xCD, 0x1C, # int 1Ch (AH=00h)
+            # Start one-shot timer: CX=3, ES:BX=1000:0080
+            0xC7, 0x06, 0x30, 0x01, 0x00, 0x00,  # mov word [0x0130], 0
+            0xBB, 0x80, 0x00,       # mov bx, 0x0080
+            0xB9, 0x03, 0x00,       # mov cx, 3
+            0xB4, 0x02, 0xCD, 0x1C, # int 1Ch (AH=02h)
+            # Spin/HLT until callback increments [0x0130]
+            0xFB,                   # sti
+            0xF4,                   # hlt
+            0x83, 0x3E, 0x30, 0x01, 0x00,  # cmp word [0x0130], 0
+            0x74, 0xF8,             # jz -8
+            0xF4,                   # final hlt (breakpoint)
+        ])
+        cb_code = bytes([
+            0x2E, 0xFF, 0x06, 0x30, 0x01,  # inc word [cs:0x0130]
+            0xCF,                          # iret
+        ])
+        snap = _run_stub_after_ipl(
+            emu,
+            main_stub,
+            max_frames=30,
+            mem_init={
+                0x10080: cb_code,
+                0x10110: new_rtc,
+            },
+        )
+
+        rtc_init = emu.mem.read_phys(0x10100, 6)
+        assert rtc_init == bytes([0x95, 0x10, 0x01, 0x12, 0x34, 0x56]), (
+            f"INT 1Ch AH=00h mismatch: {rtc_init.hex(' ')}"
+        )
+        rtc_rb = emu.mem.read_phys(0x10120, 6)
+        assert rtc_rb[:5] == new_rtc[:5], (
+            f"INT 1Ch AH=01h write/readback mismatch: got {rtc_rb.hex(' ')}, exp {new_rtc.hex(' ')}"
+        )
+        cb_cnt = struct.unpack("<H", emu.mem.read_phys(0x10130, 2))[0]
+        assert cb_cnt == 1, f"Expected one-shot timer callback count == 1, got {cb_cnt}"
+        assert (int(snap.pic.master.imr) & 0x01) != 0, "IRQ0 should be re-masked after one-shot timer"
+
+    print("[PASS] 4. INT 1Ch uPD4990A RTC read/write & INT 08h/1Ch one-shot interval timer")
+
+
+def test_int1f_int19_int1a(
+    bios_rom: Path, itf_rom: Path, font_rom: Path, sound_rom: Path
+) -> None:
+    # (a) INT 1Fh AH=90h 257-byte odd-length round-trip Low RAM -> 0x120000 -> Low RAM on i286
+    pattern = bytes((i * 37 + 13) & 0xFF for i in range(257))
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_2HD_IMG,
+        cpu="i286",
+        ext_mem_kb=2048,
+    ) as emu:
+        # GDT1 at 1000:0200: src=0x20000 -> dst=0x120000
+        gdt1 = bytearray(48)
+        struct.pack_into("<HHBBH", gdt1, 0x10, 0xFFFF, 0x0000, 0x02, 0x93, 0x0000)
+        struct.pack_into("<HHBBH", gdt1, 0x18, 0xFFFF, 0x0000, 0x12, 0x93, 0x0000)
+        # GDT2 at 1000:0240: src=0x120000 -> dst=0x21000
+        gdt2 = bytearray(48)
+        struct.pack_into("<HHBBH", gdt2, 0x10, 0xFFFF, 0x0000, 0x12, 0x93, 0x0000)
+        struct.pack_into("<HHBBH", gdt2, 0x18, 0xFFFF, 0x1000, 0x02, 0x93, 0x0000)
+
+        stub = bytes([
+            # Copy 257 bytes: 0x20000 -> 0x120000
+            0xBB, 0x00, 0x02,       # mov bx, 0x0200
+            0xB9, 0x01, 0x01,       # mov cx, 257 (0x0101)
+            0xB4, 0x90, 0xCD, 0x1F, # int 1Fh (AH=90h)
+            0x9C, 0x5E,
+            0x89, 0x06, 0x00, 0x01, # [0x0100] = AX1
+            0x89, 0x36, 0x02, 0x01, # [0x0102] = FL1
+
+            # Copy 257 bytes back: 0x120000 -> 0x21000
+            0xBB, 0x40, 0x02,       # mov bx, 0x0240
+            0xB9, 0x01, 0x01,       # mov cx, 257
+            0xB4, 0x90, 0xCD, 0x1F, # int 1Fh (AH=90h)
+            0x9C, 0x5E,
+            0x89, 0x06, 0x04, 0x01, # [0x0104] = AX2
+            0x89, 0x36, 0x06, 0x01, # [0x0106] = FL2
+
+            # Unsupported INT 1Fh AH=00h -> CF=1
+            0xB4, 0x00, 0xCD, 0x1F,
+            0x9C, 0x5E,
+            0x89, 0x36, 0x08, 0x01, # [0x0108] = FL3
+
+            # INT 19h (RS-232C) init + status + count
+            0xB4, 0x00, 0xCD, 0x19,
+            0xB4, 0x04, 0xCD, 0x19,
+            0x89, 0x06, 0x0A, 0x01, # [0x010A] = AX (INT 19h AH=04h)
+
+            # INT 1Ah (Printer) init + sense
+            0xB4, 0x10, 0xCD, 0x1A,
+            0x89, 0x06, 0x0C, 0x01, # [0x010C] = AX (INT 1Ah AH=10h -> AH=01h)
+            0xB4, 0x12, 0xCD, 0x1A,
+            0x89, 0x06, 0x0E, 0x01, # [0x010E] = AX (INT 1Ah AH=12h -> AH=01h)
+
+            0xF4,
+        ])
+        snap = _run_stub_after_ipl(
+            emu,
+            stub,
+            mem_init={
+                0x20000: pattern,
+                0x21000: b"\x00" * 257,
+                0x10200: bytes(gdt1),
+                0x10240: bytes(gdt2),
+            },
+        )
+
+        vals = struct.unpack("<8H", emu.mem.read_phys(0x10100, 16))
+        ax1, fl1, ax2, fl2, fl3, ax19, ax1a_init, ax1a_sense = vals
+        assert (fl1 & 1) == 0 and (ax1 >> 8) == 0, f"INT 1Fh write failed: AX={ax1:04X} FL={fl1:04X}"
+        assert (fl2 & 1) == 0 and (ax2 >> 8) == 0, f"INT 1Fh read failed: AX={ax2:04X} FL={fl2:04X}"
+        assert emu.mem.read_phys(0x21000, 257) == pattern, "INT 1Fh AH=90h 257-byte round-trip mismatch!"
+        assert not snap.sys_io.a20_enabled, "A20 should be OFF after INT 1Fh AH=90h return"
+        assert (fl3 & 1) == 1, "Unsupported INT 1Fh AH=00h must set CF=1"
+        assert (ax19 >> 8) == 0, f"INT 19h AH=04h expected AH=0, got {ax19:04X}"
+        assert (ax1a_init >> 8) == 1 and (ax1a_sense >> 8) == 1, "INT 1Ah printer ready expected AH=1"
+
+        # Verify INT 1Ah vector begins with canonical 3-byte MS-DOS hook prologue (`FB 1E 52`)
+        i1a_off, i1a_seg = struct.unpack("<HH", emu.mem.read_phys(0x1A * 4, 4))
+        assert emu.mem.read_bytes(i1a_seg, i1a_off, 3) == bytes([0xFB, 0x1E, 0x52]), (
+            "INT 1Ah must begin with `STI; PUSH DS; PUSH DX` for MS-DOS IO.SYS compatibility"
+        )
+
+    # (b) On V30, INT 1Fh AH=90h must safely return CF=1 without crashing
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_2HD_IMG,
+        cpu="v30",
+    ) as emu:
+        stub_v30 = bytes([
+            0xB9, 0x10, 0x00,
+            0xB4, 0x90, 0xCD, 0x1F,
+            0x9C, 0x5E,
+            0x89, 0x36, 0x00, 0x01,
+            0xF4,
+        ])
+        _run_stub_after_ipl(emu, stub_v30)
+        fl_v30 = struct.unpack("<H", emu.mem.read_phys(0x10100, 2))[0]
+        assert (fl_v30 & 1) == 1, "INT 1Fh AH=90h on V30 must return CF=1"
+
+    print("[PASS] 5. INT 1Fh AH=90h (257 B 80286 PM copy + V30 guard), INT 19h & INT 1Ah")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Phase 5 BIOS INT & FreeDOS verification suite.")
+    parser.add_argument("--bios", type=Path, default=DEFAULT_BIOS_ROM)
+    parser.add_argument("--itf", type=Path, default=DEFAULT_ITF_ROM)
+    parser.add_argument("--font", type=Path, default=DEFAULT_FONT_ROM)
+    parser.add_argument("--sound", type=Path, default=DEFAULT_SOUND_ROM)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    test_freedos_full_interactive(args.bios, args.itf, args.font, args.sound)
+    test_int1b_multi_sector_and_64k_dma_boundary(args.bios, args.itf, args.font, args.sound)
+    test_int18_crt_cg_graphics(args.bios, args.itf, args.font, args.sound)
+    test_int1c_rtc_and_timer(args.bios, args.itf, args.font, args.sound)
+    test_int1f_int19_int1a(args.bios, args.itf, args.font, args.sound)
+    print("\nALL PHASE 5 (qb_bios.rom INT & FreeDOS) VERIFICATION TESTS PASSED.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

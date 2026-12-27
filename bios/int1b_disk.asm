@@ -3,15 +3,15 @@
 ; =============================================================================
 ; Assembled into Section 2 (.bios_f800, CS = 0xF800).
 ;
-; Responsibilities (Phase 4 core + foundation for Phase 5 Step 5-1):
+; Phase 5 Step 5-1 complete clean-room implementation:
 ;   1. `fdc_init_and_detect` (FAR):
 ;      Hardware reset & Specify for 1 MB FDC (0x90/92/94) and 640 KB FDC
 ;      (0xC8/CA/CC), populating `MEMB_DISK_EQUIP` (0000:055C).
 ;   2. `int1b_handler`:
 ;      - Canonical 9-word register save stack frame (`DS,SI,DI,ES,BP,DX,CX,BX,AX`)
-;        matching PC-9801 expansion ROM ABI.
+;        with `BP == SP` for PC-9801 expansion ROM ABI compatibility.
 ;      - Delegates devices with `0000:04B0[AL >> 4] != 0` via `JMP FAR seg:0018`
-;        (enabling QuteBee-Debug built-in SASI BIOS ROM at D000:0000).
+;        (QuteBee-Debug built-in SASI BIOS ROM at D000:0000, SCSI/IDE ROMs).
 ;      - Built-in uPD765A + 8237A DMA ch2/ch3 FDD support for:
 ;          AH & 0x0F == 0x01 (Verify)
 ;          AH & 0x0F == 0x03 (Initialize)
@@ -20,22 +20,14 @@
 ;          AH & 0x0F == 0x06 (Read Data)
 ;          AH & 0x0F == 0x07 (Recalibrate)
 ;          AH & 0x0F == 0x0A (Read ID)
+;          AH & 0x0F == 0x0D (Format Track)
+;      - Multi-sector / head-crossing / cylinder-crossing transfers with
+;        64 KB DMA boundary handling (splitting at track/boundary limits and
+;        enabling PC-98 1 MB DMA boundary port 0x29 when a single sector spans
+;        a 64 KB boundary).
 ; =============================================================================
 
-; Stack frame layout in `int1b_handler` when BP = SP (after 9 pushes):
-;   [bp +  0] = AX  (AL = DA/UA, AH = Command)
-;   [bp +  2] = BX  (Transfer byte length)
-;   [bp +  4] = CX  (CL = Cylinder, CH = Sector size code N)
-;   [bp +  6] = DX  (DL = Sector R, DH = Head H)
-;   [bp +  8] = caller BP (Buffer offset)
-;   [bp + 10] = caller ES (Buffer segment)
-;   [bp + 12] = caller DI
-;   [bp + 14] = caller SI
-;   [bp + 16] = caller DS
-;   [bp + 18] = return IP
-;   [bp + 20] = return CS
-;   [bp + 22] = return FLAGS (CF is bit 0)
-
+; Caller register frame at SS:BP (after 9 pushes):
 I1B_AX                  equ     0
 I1B_BX                  equ     2
 I1B_CX                  equ     4
@@ -47,19 +39,28 @@ I1B_SI                  equ     14
 I1B_DS                  equ     16
 I1B_FLAGS               equ     22
 
-; Internal FDC context struct on stack (allocated below BP when executing FDD cmd)
-; We keep controller parameters in registers or a compact 8-byte scratch frame:
-;   [bp - 2] = MSR port   (0x0090 or 0x00C8)
-;   [bp - 4] = Ctrl port  (0x0094 or 0x00CC)
-;   [bp - 6] = low byte: DMA ch (2 or 3), high byte: INTL bit (0x08 or 0x04)
-;   [bp - 8] = low byte: unit (0..3),     high byte: port 0xBE value (0x03 or 0x02)
+; Local FDC scratch variables allocated below BP (24 bytes: [bp-24..bp-1]):
+FDC_MSR                 equ     -2      ; word: MSR port (0x90 or 0xC8)
+FDC_CTRL                equ     -4      ; word: Ctrl port (0x94 or 0xCC)
+FDC_DMA_CH              equ     -6      ; byte: DMA channel (2 or 3)
+FDC_INT_BIT             equ     -5      ; byte: WA_DISK_INTL bit (0x08 or 0x04)
+FDC_UNIT                equ     -8      ; byte: drive unit (0..3)
+FDC_MODE_BE             equ     -7      ; byte: port 0xBE mode (0x03 or 0x02)
+FDC_CUR_LO              equ     -10     ; word: current physical addr bits 15..0
+FDC_CUR_PAGE            equ     -12     ; byte: current physical addr bits 19..16
+FDC_DMA_MODE            equ     -11     ; byte: 8237A mode base (44h/48h/40h)
+FDC_REM_BYTES           equ     -14     ; word: remaining transfer bytes
+FDC_CMD_OP              equ     -16     ; byte: uPD765A base opcode (06h/05h)
+FDC_CUR_C               equ     -15     ; byte: current cylinder C
+FDC_CUR_H               equ     -18     ; byte: current head H (0/1)
+FDC_CUR_R               equ     -17     ; byte: current sector R (1..EOT)
+FDC_CUR_N               equ     -20     ; byte: sector size code N (0..3)
+FDC_CUR_EOT             equ     -19     ; byte: track EOT
+FDC_CUR_GPL             equ     -22     ; byte: track GPL
+FDC_SPAN_BOUND          equ     -21     ; byte: 1 if current chunk spans 64KB boundary
+FDC_SEC_SIZE            equ     -24     ; word: bytes per sector (128 << N)
 
-FDC_MSR                 equ     -2
-FDC_CTRL                equ     -4
-FDC_DMA_CH              equ     -6
-FDC_INT_BIT             equ     -5
-FDC_UNIT                equ     -8
-FDC_MODE_BE             equ     -7
+FDC_LOCAL_BYTES         equ     24
 
 ; -----------------------------------------------------------------------------
 ; fdc_init_and_detect (FAR): Reset 1 MB & 640 KB FDCs and set MEMB_DISK_EQUIP
@@ -96,7 +97,6 @@ fdc_init_and_detect:
         out     0x5F, al
 
         ; Mark standard dual 1 MB FDD drives present in MEMB_DISK_EQUIP (0000:055C)
-        ; (bits 0..1 = 1 MB FDD 0 & 1; SASI bits in 055Dh are set by SASI ROM init)
         mov     word [WA_DISK_EQUIP], 0x0003
         mov     byte [WA_DISK_INTL], 0x00
 
@@ -113,15 +113,14 @@ fdc_hw_reset_and_specify:
         push    ax
         push    cx
 
-        ; Assert RST | FRY | MTON (0xC8), wait briefly, then release RST (0x48)
         xchg    dx, bx                  ; DX = Ctrl port
-        mov     al, 0xC8
+        mov     al, 0xC8                ; RST | FRY | MTON
         out     dx, al
         mov     cx, 32
 .rst_delay:
         out     0x5F, al
         loop    .rst_delay
-        mov     al, 0x48
+        mov     al, 0x48                ; Release RST, keep FRY | MTON
         out     dx, al
         mov     cx, 32
 .rel_delay:
@@ -179,11 +178,8 @@ int1b_handler:
         jz      .builtin_fdd
 
         ; --- Delegate to C-Bus Expansion ROM at (BH << 8):0018 ---
-        ; PC-9801 expansion ROM INT 1Bh ABI requires:
-        ;   - 9-word register frame on stack (`AX..DS` at SS:SP)
-        ;   - BP == SP pointing to the saved register frame (expansion ROMs and
-        ;     SASI HLE read/write caller AX/BX/CX/DX/BP/ES/FLAGS via [SS:BP+...])
-        ;   - Expansion ROM exits via `pop ax..pop ds; iret`.
+        ; PC-9801 expansion ROM INT 1Bh ABI requires BP == SP pointing to the
+        ; 9-word register frame on the stack; expansion ROM exits via POPs+IRET.
         mov     word [WA_EXT_JMP_OFF], 0x0018
         xor     bl, bl                  ; BX = seg (e.g. 0xD000)
         mov     [WA_EXT_JMP_SEG], bx
@@ -198,7 +194,7 @@ int1b_handler:
 ; -----------------------------------------------------------------------------
 .builtin_fdd:
         mov     bp, sp
-        sub     sp, 8                   ; Reserve FDC context scratch [bp-8..bp-1]
+        sub     sp, FDC_LOCAL_BYTES
 
         ; Decode DA/UA (AL) -> 1 MB FDC vs 640 KB FDC
         mov     al, [bp + I1B_AX]
@@ -211,10 +207,6 @@ int1b_handler:
         je      .sel_1mb
         cmp     ah, 0x10                ; 1 MB 2HD (alt)
         je      .sel_1mb
-        cmp     ah, 0x30                ; 1.44 MB (1 MB FDC)
-        je      .sel_1mb
-        cmp     ah, 0xB0                ; 1.44 MB (alt)
-        je      .sel_1mb
 
         cmp     ah, 0x70                ; 640 KB 2DD
         je      .sel_640k
@@ -223,8 +215,8 @@ int1b_handler:
         cmp     ah, 0xF0                ; 640 KB 2DD (alt)
         je      .sel_640k
 
-        ; Unrecognized / unattached device
-        mov     ah, 0x40                ; Equipment check
+        ; 3-mode 1.44 MB (0x30/0xB0) & unattached devices return 0x40 (UX21 compat)
+        mov     ah, 0x40
         jmp     int1b_ret_err
 
 .sel_1mb:
@@ -266,9 +258,10 @@ int1b_handler:
         je      int1b_cmd_verify
         cmp     al, 0x0A                ; Read ID
         je      int1b_cmd_read_id
+        cmp     al, 0x0D                ; Format Track
+        je      int1b_cmd_format
 
-        ; Unsupported command -> safe error return
-        mov     ah, 0x40
+        mov     ah, 0x40                ; Unsupported command
         jmp     int1b_ret_err
 
 ; -----------------------------------------------------------------------------
@@ -285,7 +278,6 @@ int1b_cmd_init:
 ; AH & 0Fh == 04h: Sense Drive Status
 ; -----------------------------------------------------------------------------
 int1b_cmd_sense:
-        ; Turn motor ON briefly before sensing drive status
         mov     dx, [bp + FDC_CTRL]
         mov     al, 0x08                ; MTON
         out     dx, al
@@ -301,15 +293,20 @@ int1b_cmd_sense:
         call    fdc_read_byte           ; AL = ST3
         jc      .not_ready
 
-        ; ST3 bit 5 (0x20) = Ready
-        test    al, 0x20
+        test    al, 0x20                ; ST3 bit 5 = Ready
         jz      .not_ready
 
         ; Build PC-98 Sense status in AH:
-        ;   bit 4 (0x10): Write Protect (from ST3 bit 6 = 0x40)
-        ;   bit 0 (0x01): Double-sided / 2HD present
-        mov     ah, 0x01
-        test    al, 0x40
+        ;   bit 4 (0x10): Write Protect (ST3 bit 6)
+        ;   bit 3 (0x08): Double-sided / ready
+        ;   bit 2 (0x04): 2HD media / 1 MB mode
+        ;   bit 0 (0x01): Drive ready
+        mov     ah, 0x0D                ; Standard 2HD ready status
+        cmp     byte [bp + FDC_DMA_CH], 2
+        je      .chk_wp
+        mov     ah, 0x09                ; 640 KB 2DD ready status
+.chk_wp:
+        test    al, 0x40                ; Write Protect?
         jz      .sense_ok
         or      ah, 0x10
 .sense_ok:
@@ -330,26 +327,35 @@ int1b_cmd_recal:
 
 ; -----------------------------------------------------------------------------
 ; AH & 0Fh == 06h (Read) / 05h (Write) / 01h (Verify)
+; Supports multi-sector, head-crossing, cylinder-crossing, and 64 KB DMA
+; boundary-safe transfers.
 ; -----------------------------------------------------------------------------
 int1b_cmd_read:
-        mov     bl, 0x44                ; 8237A DMA: Single, Inc, Write-to-RAM (FDC->RAM)
-        mov     bh, 0x06                ; uPD765A Read Data base opcode
+        mov     byte [bp + FDC_DMA_MODE], 0x44 ; Single, Inc, Write-to-RAM
+        mov     byte [bp + FDC_CMD_OP], 0x06   ; uPD765A Read Data
         jmp     short int1b_do_rwv
 
 int1b_cmd_write:
-        mov     bl, 0x48                ; 8237A DMA: Single, Inc, Read-from-RAM (RAM->FDC)
-        mov     bh, 0x05                ; uPD765A Write Data base opcode
+        mov     byte [bp + FDC_DMA_MODE], 0x48 ; Single, Inc, Read-from-RAM
+        mov     byte [bp + FDC_CMD_OP], 0x05   ; uPD765A Write Data
         jmp     short int1b_do_rwv
 
 int1b_cmd_verify:
-        mov     bl, 0x40                ; 8237A DMA: Single, Inc, Verify
-        mov     bh, 0x06                ; uPD765A Read Data base opcode
+        mov     byte [bp + FDC_DMA_MODE], 0x40 ; Single, Inc, Verify
+        mov     byte [bp + FDC_CMD_OP], 0x06   ; uPD765A Read Data
 
 int1b_do_rwv:
-        ; Save DMA mode (BL) and FDC base cmd (BH) across seek
-        push    bx
+        ; Check zero transfer length
+        mov     ax, [bp + I1B_BX]
+        or      ax, ax
+        jnz     .nonzero_len
+        xor     ah, ah
+        jmp     int1b_ret_ok
 
-        ; Verify drive is ready before DMA transfer
+.nonzero_len:
+        mov     [bp + FDC_REM_BYTES], ax
+
+        ; Verify drive is ready before starting transfer
         mov     dx, [bp + FDC_CTRL]
         mov     al, 0x08                ; MTON
         out     dx, al
@@ -367,36 +373,112 @@ int1b_do_rwv:
         test    al, 0x20                ; Ready?
         jz      .rwv_not_ready
 
-        ; Perform Seek / Recalibrate if requested (AH bit 7) or always for safety
-        mov     al, [bp + I1B_CX]       ; CL = target cylinder
+        ; Initialize 20-bit physical address (ES << 4) + BP
+        mov     ax, [bp + I1B_ES]
+        mov     cl, 4
+        shl     ax, cl
+        mov     dx, [bp + I1B_ES]
+        shr     dx, cl
+        shr     dx, cl
+        shr     dx, cl
+        add     ax, [bp + I1B_BP]
+        adc     dl, 0
+        and     dl, 0x0F
+        mov     [bp + FDC_CUR_LO], ax
+        mov     [bp + FDC_CUR_PAGE], dl
+
+        ; Initialize C, H, R, N, sector size (128 << N), and EOT/GPL
+        mov     al, [bp + I1B_CX]       ; CL = Cylinder
+        mov     [bp + FDC_CUR_C], al
+        mov     al, [bp + I1B_DX + 1]   ; DH = Head
+        and     al, 0x01
+        mov     [bp + FDC_CUR_H], al
+        mov     al, [bp + I1B_DX]       ; DL = Sector R
+        mov     [bp + FDC_CUR_R], al
+        mov     al, [bp + I1B_CX + 1]   ; CH = N (0..3)
+        and     al, 0x03
+        mov     [bp + FDC_CUR_N], al
+
+        mov     cl, al
+        mov     ax, 128
+        shl     ax, cl                  ; AX = 128 << N (128/256/512/1024)
+        mov     [bp + FDC_SEC_SIZE], ax
+
+        mov     al, [bp + FDC_CUR_N]
+        call    fdc_get_eot_gpl         ; AL = EOT, AH = GPL
+        mov     [bp + FDC_CUR_EOT], al
+        mov     [bp + FDC_CUR_GPL], ah
+
+; --- Chunk loop: transfer up to track-end & 64 KB boundary per FDC command ---
+.chunk_loop:
+        cmp     word [bp + FDC_REM_BYTES], 0
+        je      .rwv_all_done
+
+        ; Seek to current cylinder [bp + FDC_CUR_C]
+        mov     al, [bp + FDC_CUR_C]
         call    fdc_do_seek
-        jc      .rwv_pop_err
+        jc      int1b_ret_err
 
-        pop     bx                      ; BL = DMA mode, BH = FDC base opcode
-
-        ; Check zero transfer length
-        mov     cx, [bp + I1B_BX]
-        or      cx, cx
-        jnz     .len_ok
+        ; Compute max sectors remaining on current track: track_secs = EOT - R + 1
+        xor     ax, ax
+        mov     al, [bp + FDC_CUR_EOT]
+        sub     al, [bp + FDC_CUR_R]
+        jb      .use_single_sec         ; If caller passed R > EOT, try 1 sector
+        inc     al                      ; AL = sectors remaining on track (1..EOT)
+        jmp     short .have_track_secs
+.use_single_sec:
+        mov     al, 1
+.have_track_secs:
+        ; track_bytes = min(track_secs * sec_size, 0x8000)
         xor     ah, ah
-        jmp     int1b_ret_ok
+        mul     word [bp + FDC_SEC_SIZE] ; DX:AX = track_secs * sec_size
+        or      dx, dx
+        jnz     .cap_track_bytes
+        cmp     ax, [bp + FDC_REM_BYTES]
+        jbe     .have_chunk_bytes
+.cap_track_bytes:
+        mov     ax, [bp + FDC_REM_BYTES]
+.have_chunk_bytes:
+        ; AX = desired chunk bytes (<= remaining bytes & <= track end)
+        ; Check 64 KB DMA boundary: avail_in_page = 0x10000 - cur_lo
+        mov     byte [bp + FDC_SPAN_BOUND], 0
+        mov     bx, [bp + FDC_CUR_LO]
+        or      bx, bx
+        jz      .dma_chunk_ready        ; Starts at page offset 0 -> never crosses (<64KB)
+        neg     bx                      ; BX = bytes until 64 KB boundary (1..0xFFFF)
+        cmp     ax, bx
+        jbe     .dma_chunk_ready        ; Fits cleanly inside current 64 KB page
 
-.rwv_not_ready:
-        pop     bx
-        mov     ah, 0x60
-        jmp     int1b_ret_err
+        ; Chunk would cross 64 KB boundary.
+        ; If at least 1 full sector fits before boundary, clamp chunk to whole
+        ; sectors before the boundary; otherwise transfer exactly 1 sector with
+        ; PC-98 1 MB DMA boundary mode (port 0x29 bit 2=1) enabled.
+        cmp     bx, [bp + FDC_SEC_SIZE]
+        jb      .span_single_sector
 
-.rwv_pop_err:
-        pop     bx
-        jmp     int1b_ret_err
+        ; Clamp BX down to whole sectors: (BX / sec_size) * sec_size
+        xor     dx, dx
+        mov     ax, bx
+        div     word [bp + FDC_SEC_SIZE] ; AX = full sectors fitting before boundary
+        mul     word [bp + FDC_SEC_SIZE] ; AX = clamped chunk bytes
+        jmp     short .dma_chunk_ready
 
-.len_ok:
-        ; Program 8237A DMA channel (ch2 for 1MB, ch3 for 640KB)
-        ;   ES:BP(caller) -> 20-bit physical address = (ES << 4) + BP
-        push    bx                      ; Preserve BL/BH
-        mov     al, bl                  ; DMA mode base
-        call    fdc_setup_dma
-        pop     bx
+.span_single_sector:
+        ; Single sector straddles 64 KB boundary: clamp to min(rem_bytes, sec_size)
+        ; and temporarily enable 1 MB DMA boundary mode on port 0x29.
+        mov     ax, [bp + FDC_SEC_SIZE]
+        cmp     ax, [bp + FDC_REM_BYTES]
+        jbe     .mark_span
+        mov     ax, [bp + FDC_REM_BYTES]
+.mark_span:
+        mov     byte [bp + FDC_SPAN_BOUND], 1
+
+.dma_chunk_ready:
+        ; AX = chunk_bytes (> 0) for this FDC transfer
+        push    ax                      ; Save chunk_bytes on stack
+
+        ; Program 8237A DMA channel for (cur_page:cur_lo, len=AX)
+        call    fdc_setup_dma_chunk
 
         ; Enable DMA + Motor ON on FDC control port
         mov     dx, [bp + FDC_CTRL]
@@ -409,98 +491,117 @@ int1b_do_rwv:
         not     al
         and     [WA_DISK_INTL], al
 
-        ; Build uPD765A command byte: base | MFM (bit6) | MT (bit5)
+        ; Send 9-byte uPD765A Read/Write Data command
         mov     al, [bp + I1B_AX + 1]   ; Caller AH
-        and     al, 0x60                ; Preserve MFM & MT flags
-        or      al, bh                  ; Combine with Read (06h) / Write (05h)
+        and     al, 0x40                ; Preserve MFM flag (bit 6); single-head per chunk
+        or      al, [bp + FDC_CMD_OP]
 
         mov     dx, [bp + FDC_MSR]
         call    fdc_write_byte          ; Byte 0: Command
-        jc      .rwv_dma_fail
+        jc      .chunk_dma_fail
 
-        ; Byte 1: (Head << 2) | Unit
-        mov     al, [bp + I1B_DX + 1]   ; DH = Head
-        and     al, 0x01
+        mov     al, [bp + FDC_CUR_H]
         shl     al, 1
         shl     al, 1
         or      al, [bp + FDC_UNIT]
+        call    fdc_write_byte          ; Byte 1: (H << 2) | unit
+        jc      .chunk_dma_fail
+
+        mov     al, [bp + FDC_CUR_C]
+        call    fdc_write_byte          ; Byte 2: C
+        jc      .chunk_dma_fail
+
+        mov     al, [bp + FDC_CUR_H]
+        call    fdc_write_byte          ; Byte 3: H
+        jc      .chunk_dma_fail
+
+        mov     al, [bp + FDC_CUR_R]
+        call    fdc_write_byte          ; Byte 4: R
+        jc      .chunk_dma_fail
+
+        mov     al, [bp + FDC_CUR_N]
+        call    fdc_write_byte          ; Byte 5: N
+        jc      .chunk_dma_fail
+
+        ; Byte 6: EOT = max(cur_eot, cur_r)
+        mov     al, [bp + FDC_CUR_EOT]
+        cmp     al, [bp + FDC_CUR_R]
+        jae     .send_eot
+        mov     al, [bp + FDC_CUR_R]
+.send_eot:
         call    fdc_write_byte
-        jc      .rwv_dma_fail
+        jc      .chunk_dma_fail
 
-        ; Byte 2: Cylinder C
-        mov     al, [bp + I1B_CX]       ; CL
-        call    fdc_write_byte
-        jc      .rwv_dma_fail
+        mov     al, [bp + FDC_CUR_GPL]
+        call    fdc_write_byte          ; Byte 7: GPL
+        jc      .chunk_dma_fail
 
-        ; Byte 3: Head H
-        mov     al, [bp + I1B_DX + 1]   ; DH
-        and     al, 0x01
-        call    fdc_write_byte
-        jc      .rwv_dma_fail
-
-        ; Byte 4: Sector R
-        mov     al, [bp + I1B_DX]       ; DL
-        call    fdc_write_byte
-        jc      .rwv_dma_fail
-
-        ; Byte 5: Sector Size Code N
-        mov     al, [bp + I1B_CX + 1]   ; CH
-        call    fdc_write_byte
-        jc      .rwv_dma_fail
-
-        ; Byte 6: EOT (End of Track based on N)
-        mov     al, [bp + I1B_CX + 1]   ; CH = N
-        call    fdc_get_eot_gpl         ; Returns AL = EOT, AH = GPL
-        push    ax
-        call    fdc_write_byte          ; Byte 6: EOT
-        pop     ax
-        jc      .rwv_dma_fail
-
-        ; Byte 7: GPL (Gap 3 length)
-        mov     al, ah
-        call    fdc_write_byte
-        jc      .rwv_dma_fail
-
-        ; Byte 8: DTL (0x80 if N==0, else 0xFF)
         mov     al, 0xFF
-        cmp     byte [bp + I1B_CX + 1], 0
+        cmp     byte [bp + FDC_CUR_N], 0
         jne     .send_dtl
         mov     al, 0x80
 .send_dtl:
-        call    fdc_write_byte
-        jc      .rwv_dma_fail
+        call    fdc_write_byte          ; Byte 8: DTL
+        jc      .chunk_dma_fail
 
-        ; Wait for FDC completion IRQ (INT 13h / INT 12h)
+        ; Await completion IRQ and read 7-byte result phase
         call    fdc_wait_irq
-        jc      .rwv_dma_timeout
+        jc      .chunk_dma_timeout
 
-        ; Read 7-byte result phase (ST0, ST1, ST2, C, H, R, N)
         call    fdc_read_result7
-        jc      .rwv_dma_fail
+        jc      .chunk_dma_fail
 
-        ; Mask DMA channel after transfer
-        mov     al, [bp + FDC_DMA_CH]
-        or      al, 0x04
-        out     0x15, al
+        call    fdc_finish_dma_chunk
 
-        ; Translate uPD765A ST0/ST1/ST2 to PC-98 INT 1Bh status
+        ; Evaluate result (ST0/ST1/ST2)
         call    fdc_eval_result7
-        jc      int1b_ret_err
+        jc      .chunk_pop_err
+
+        ; Advance cur_lo/cur_page, rem_bytes, and (C, H, R)
+        pop     ax                      ; AX = chunk_bytes transferred
+        sub     [bp + FDC_REM_BYTES], ax
+        add     [bp + FDC_CUR_LO], ax
+        adc     byte [bp + FDC_CUR_PAGE], 0
+        and     byte [bp + FDC_CUR_PAGE], 0x0F
+
+        ; Advance sector counter by ceil(chunk_bytes / sec_size)
+        xor     dx, dx
+        add     ax, [bp + FDC_SEC_SIZE]
+        dec     ax
+        div     word [bp + FDC_SEC_SIZE] ; AL = sectors transferred
+        add     al, [bp + FDC_CUR_R]
+        mov     [bp + FDC_CUR_R], al
+        cmp     al, [bp + FDC_CUR_EOT]
+        jbe     .next_chunk
+        mov     byte [bp + FDC_CUR_R], 1
+        xor     byte [bp + FDC_CUR_H], 1
+        jnz     .next_chunk
+        inc     byte [bp + FDC_CUR_C]
+.next_chunk:
+        jmp     .chunk_loop
+
+.rwv_all_done:
         xor     ah, ah
         jmp     int1b_ret_ok
 
-.rwv_dma_timeout:
-        mov     al, [bp + FDC_DMA_CH]
-        or      al, 0x04
-        out     0x15, al
-        mov     ah, 0x60                ; Timeout / Not Ready
+.rwv_not_ready:
+        mov     ah, 0x60
         jmp     int1b_ret_err
 
-.rwv_dma_fail:
-        mov     al, [bp + FDC_DMA_CH]
-        or      al, 0x04
-        out     0x15, al
-        mov     ah, 0xA0                ; Equipment / FDC error
+.chunk_dma_timeout:
+        call    fdc_finish_dma_chunk
+        pop     ax
+        mov     ah, 0x60
+        jmp     int1b_ret_err
+
+.chunk_dma_fail:
+        call    fdc_finish_dma_chunk
+        pop     ax
+        mov     ah, 0xA0
+        jmp     int1b_ret_err
+
+.chunk_pop_err:
+        pop     bx                      ; Discard saved chunk_bytes (keep AH error)
         jmp     int1b_ret_err
 
 ; -----------------------------------------------------------------------------
@@ -512,7 +613,6 @@ int1b_cmd_read_id:
         out     dx, al
         out     0x5F, al
 
-        ; Seek if AH bit 7 set
         test    byte [bp + I1B_AX + 1], 0x80
         jz      .no_seek
         mov     al, [bp + I1B_CX]
@@ -548,7 +648,7 @@ int1b_cmd_read_id:
         jc      int1b_ret_err
 
         ; Return detected C, H, R, N in caller CX & DX
-        call    fdc_result_ptr          ; SI = result buffer in DS=0000
+        call    fdc_result_ptr
         mov     al, [si + 3]            ; C -> CL
         mov     [bp + I1B_CX], al
         mov     al, [si + 6]            ; N -> CH
@@ -569,6 +669,114 @@ int1b_cmd_read_id:
         jmp     int1b_ret_err
 
 ; -----------------------------------------------------------------------------
+; AH & 0Fh == 0Dh: Format Track
+; Input: BX = ID table byte length (4 * SC), CH = N, CL = C, DH = H, DL = fill
+;        ES:BP = ID table buffer (4 bytes per sector: C, H, R, N)
+; -----------------------------------------------------------------------------
+int1b_cmd_format:
+        mov     dx, [bp + FDC_CTRL]
+        mov     al, 0x08                ; MTON
+        out     dx, al
+        out     0x5F, al
+
+        ; Seek to target cylinder CL
+        mov     al, [bp + I1B_CX]
+        call    fdc_do_seek
+        jc      int1b_ret_err
+
+        ; Compute 20-bit physical address for ID table
+        mov     ax, [bp + I1B_ES]
+        mov     cl, 4
+        shl     ax, cl
+        mov     dx, [bp + I1B_ES]
+        shr     dx, cl
+        shr     dx, cl
+        shr     dx, cl
+        add     ax, [bp + I1B_BP]
+        adc     dl, 0
+        and     dl, 0x0F
+        mov     [bp + FDC_CUR_LO], ax
+        mov     [bp + FDC_CUR_PAGE], dl
+        mov     byte [bp + FDC_DMA_MODE], 0x48 ; Read-from-RAM (RAM->FDC)
+        mov     byte [bp + FDC_SPAN_BOUND], 0
+
+        mov     ax, [bp + I1B_BX]       ; ID table length in bytes
+        or      ax, ax
+        jnz     .fmt_len_ok
+        xor     ah, ah
+        jmp     int1b_ret_ok
+.fmt_len_ok:
+        call    fdc_setup_dma_chunk
+
+        mov     dx, [bp + FDC_CTRL]
+        mov     al, 0x18                ; DMAE | MTON
+        out     dx, al
+        out     0x5F, al
+
+        mov     al, [bp + FDC_INT_BIT]
+        not     al
+        and     [WA_DISK_INTL], al
+
+        ; Send 6-byte uPD765A Format a Track command
+        mov     dx, [bp + FDC_MSR]
+        mov     al, [bp + I1B_AX + 1]
+        and     al, 0x40                ; MFM flag
+        or      al, 0x0D                ; Format Track
+        call    fdc_write_byte
+        jc      .fmt_err
+
+        mov     al, [bp + I1B_DX + 1]   ; Head
+        and     al, 0x01
+        shl     al, 1
+        shl     al, 1
+        or      al, [bp + FDC_UNIT]
+        call    fdc_write_byte
+        jc      .fmt_err
+
+        mov     al, [bp + I1B_CX + 1]   ; N
+        and     al, 0x03
+        call    fdc_write_byte
+        jc      .fmt_err
+
+        mov     ax, [bp + I1B_BX]       ; SC = BX / 4
+        shr     ax, 1
+        shr     ax, 1
+        call    fdc_write_byte
+        jc      .fmt_err
+
+        ; Format GPL based on N
+        mov     al, [bp + I1B_CX + 1]
+        and     al, 0x03
+        call    fdc_get_fmt_gpl
+        call    fdc_write_byte
+        jc      .fmt_err
+
+        mov     al, [bp + I1B_DX]       ; Fill byte D (DL)
+        call    fdc_write_byte
+        jc      .fmt_err
+
+        call    fdc_wait_irq
+        jc      .fmt_timeout
+
+        call    fdc_read_result7
+        jc      .fmt_err
+
+        call    fdc_finish_dma_chunk
+        call    fdc_eval_result7
+        jc      int1b_ret_err
+        xor     ah, ah
+        jmp     int1b_ret_ok
+
+.fmt_timeout:
+        call    fdc_finish_dma_chunk
+        mov     ah, 0x60
+        jmp     int1b_ret_err
+.fmt_err:
+        call    fdc_finish_dma_chunk
+        mov     ah, 0xA0
+        jmp     int1b_ret_err
+
+; -----------------------------------------------------------------------------
 ; Common INT 1Bh Return Paths (update caller AH & FLAGS.CF)
 ; -----------------------------------------------------------------------------
 int1b_ret_ok:
@@ -581,7 +789,7 @@ int1b_ret_err:
         or      word [bp + I1B_FLAGS], 0x0001 ; CF = 1
 
 int1b_ret_common:
-        mov     sp, bp                  ; Release scratch frame
+        mov     sp, bp
         pop     ax
         pop     bx
         pop     cx
@@ -598,7 +806,6 @@ int1b_ret_common:
 ; =============================================================================
 
 ; fdc_do_recalibrate: Issue Recalibrate (0x07, unit) and await IRQ
-; Output: CF=0 on success, CF=1 & AH=error on failure
 fdc_do_recalibrate:
         mov     dx, [bp + FDC_CTRL]
         mov     al, 0x08                ; MTON
@@ -622,11 +829,10 @@ fdc_do_recalibrate:
 
         call    fdc_result_ptr
         mov     al, [si]                ; ST0 stored by IRQ handler
-        test    al, 0xC0                ; Normal termination (00b)?
+        test    al, 0xC0
         jnz     .check_st0
         clc
         ret
-
 .check_st0:
         test    al, 0x08
         jnz     .timeout
@@ -644,7 +850,7 @@ fdc_do_seek:
         or      al, al
         jz      fdc_do_recalibrate
 
-        push    ax                      ; Save target cylinder
+        push    ax
         mov     al, [bp + FDC_INT_BIT]
         not     al
         and     [WA_DISK_INTL], al
@@ -656,7 +862,7 @@ fdc_do_seek:
         mov     al, [bp + FDC_UNIT]
         call    fdc_write_byte
         jc      .pop_err
-        pop     ax                      ; AL = NCN (cylinder)
+        pop     ax
         call    fdc_write_byte
         jc      .err
 
@@ -664,12 +870,11 @@ fdc_do_seek:
         jc      .timeout
 
         call    fdc_result_ptr
-        mov     al, [si]                ; ST0 stored by IRQ handler
+        mov     al, [si]
         test    al, 0xC0
         jnz     .check_st0
         clc
         ret
-
 .pop_err:
         pop     ax
 .err:
@@ -687,86 +892,77 @@ fdc_do_seek:
         stc
         ret
 
-; fdc_setup_dma: Program 8237A DMAC ch2 (1MB) or ch3 (640KB)
-; Input : AL = DMA mode base (0x44=Read, 0x48=Write, 0x40=Verify)
-;         caller ES = [bp+I1B_ES], caller BP = [bp+I1B_BP], len = [bp+I1B_BX]
-fdc_setup_dma:
+; fdc_setup_dma_chunk: Program 8237A DMAC ch2/ch3 for AX bytes at cur_page:cur_lo
+fdc_setup_dma_chunk:
         push    ax
         push    bx
         push    cx
         push    dx
 
+        mov     cx, ax                  ; CX = chunk_bytes
         mov     bl, [bp + FDC_DMA_CH]   ; 2 or 3
-        mov     bh, al                  ; DMA mode base
 
-        ; Mask DMA channel while programming
+        ; Mask DMA channel
         mov     al, bl
         or      al, 0x04
         out     0x15, al
         out     0x5F, al
 
-        ; Clear byte pointer flip-flop
+        ; If this single-sector chunk crosses a 64 KB boundary, enable PC-98
+        ; 1 MB DMA boundary increment mode (port 0x29 bit 2 = 1)
+        cmp     byte [bp + FDC_SPAN_BOUND], 0
+        je      .no_1mb_mode
+        mov     al, bl
+        or      al, 0x04                ; 1 MB auto-carry mode for channel
+        out     0x29, al
+        out     0x5F, al
+.no_1mb_mode:
+
+        ; Clear flip-flop & set DMA mode register
         xor     al, al
         out     0x19, al
         out     0x5F, al
-
-        ; Set DMA mode register (mode_base | ch)
-        mov     al, bh
+        mov     al, [bp + FDC_DMA_MODE]
         or      al, bl
         out     0x17, al
         out     0x5F, al
 
-        ; Compute 20-bit physical address = (ES << 4) + BP
-        ;   DX:AX => DL = page (bits 19..16), AX = low 16 bits
-        mov     ax, [bp + I1B_ES]
-        mov     cl, 4
-        shl     ax, cl                  ; AX = ES << 4 (low 16)
-        mov     dx, [bp + I1B_ES]
-        shr     dx, cl
-        shr     dx, cl
-        shr     dx, cl                  ; DL = ES >> 12 (bits 19..16)
-        add     ax, [bp + I1B_BP]       ; Add buffer offset
-        adc     dl, 0                   ; Propagate carry into page nibble
-        and     dl, 0x0F
+        mov     ax, [bp + FDC_CUR_LO]
+        mov     dl, [bp + FDC_CUR_PAGE]
+        dec     cx                      ; DMA count = chunk_bytes - 1
 
-        ; Select channel I/O ports:
-        ;   ch2: addr=0x09, count=0x0B, page=0x23
-        ;   ch3: addr=0x0D, count=0x0F, page=0x25
         cmp     bl, 2
-        jne     .dma_ch3
+        jne     .ch3
 
-        ; Channel 2
+        ; Channel 2: page=0x23, addr=0x09, count=0x0B
         push    ax
         mov     al, dl
-        out     0x23, al                ; Page register ch2
+        out     0x23, al
         pop     ax
-        out     0x09, al                ; Base addr low
+        out     0x09, al
         mov     al, ah
-        out     0x09, al                ; Base addr high
-        mov     ax, [bp + I1B_BX]
-        dec     ax                      ; Count = len - 1
-        out     0x0B, al                ; Count low
-        mov     al, ah
-        out     0x0B, al                ; Count high
+        out     0x09, al
+        mov     al, cl
+        out     0x0B, al
+        mov     al, ch
+        out     0x0B, al
         jmp     short .unmask
 
-.dma_ch3:
-        ; Channel 3
+.ch3:
+        ; Channel 3: page=0x25, addr=0x0D, count=0x0F
         push    ax
         mov     al, dl
-        out     0x25, al                ; Page register ch3
+        out     0x25, al
         pop     ax
-        out     0x0D, al                ; Base addr low
+        out     0x0D, al
         mov     al, ah
-        out     0x0D, al                ; Base addr high
-        mov     ax, [bp + I1B_BX]
-        dec     ax
-        out     0x0F, al                ; Count low
-        mov     al, ah
-        out     0x0F, al                ; Count high
+        out     0x0D, al
+        mov     al, cl
+        out     0x0F, al
+        mov     al, ch
+        out     0x0F, al
 
 .unmask:
-        ; Unmask DMA channel
         mov     al, bl
         out     0x15, al
         out     0x5F, al
@@ -777,12 +973,25 @@ fdc_setup_dma:
         pop     ax
         ret
 
+; fdc_finish_dma_chunk: Mask DMA channel & restore 64 KB boundary mode if changed
+fdc_finish_dma_chunk:
+        push    ax
+        mov     al, [bp + FDC_DMA_CH]
+        or      al, 0x04
+        out     0x15, al
+        cmp     byte [bp + FDC_SPAN_BOUND], 0
+        je      .done
+        mov     al, [bp + FDC_DMA_CH]   ; Restore standard 64 KB boundary mode
+        out     0x29, al
+.done:
+        pop     ax
+        ret
+
 ; fdc_write_byte: Write AL to uPD765A Data port (DX = MSR port, Data = DX+2)
-; Output: CF=0 ok, CF=1 timeout
 fdc_write_byte:
         push    ax
         push    cx
-        mov     ah, al                  ; Save data byte
+        mov     ah, al
         mov     cx, 0x4000
 .wait:
         in      al, dx
@@ -806,7 +1015,6 @@ fdc_write_byte:
         ret
 
 ; fdc_read_byte: Read byte into AL from uPD765A Data port (DX = MSR port)
-; Output: CF=0 & AL=byte, CF=1 timeout
 fdc_read_byte:
         push    cx
         mov     cx, 0x4000
@@ -828,16 +1036,14 @@ fdc_read_byte:
         ret
 
 ; fdc_wait_irq: Wait for FDC IRQ completion bit in WA_DISK_INTL (0000:055E)
-; Output: CF=0 received, CF=1 timeout
 fdc_wait_irq:
         push    ax
         push    cx
         push    dx
 
         mov     ah, [bp + FDC_INT_BIT]
-        sti                             ; Interrupts MUST be enabled to receive IRQ10/11!
+        sti
 
-        ; Bounded wait (handles both instant emulator IRQs and multi-ms delays)
         mov     dx, 0x0040
 .outer:
         mov     cx, 0x8000
@@ -853,7 +1059,6 @@ fdc_wait_irq:
         pop     ax
         stc
         ret
-
 .got_irq:
         pop     dx
         pop     cx
@@ -906,23 +1111,22 @@ fdc_eval_result7:
         push    si
         call    fdc_result_ptr
         mov     al, [si + 0]            ; ST0
-        test    al, 0xC0                ; IC bits == 00 -> Normal Termination
+        test    al, 0xC0
         jz      .ok
 
-        ; Check abnormal termination reasons
         test    al, 0x08                ; NR (Not Ready)
         jnz     .not_ready
         mov     al, [si + 1]            ; ST1
         test    al, 0x02                ; NW (Write Protect)
         jnz     .write_prot
-        test    al, 0x20                ; DE (Data / CRC Error)
+        test    al, 0x20                ; DE (CRC Error)
         jnz     .crc_err
-        test    al, 0x04                ; ND (No Data / Sector not found)
+        test    al, 0x04                ; ND (No Data)
         jnz     .no_data
-        test    al, 0x01                ; MA (Missing Address Mark)
-        jnz     .no_am
+        test    al, 0x80                ; EN (End of Cylinder - ok if TC reached)
+        jnz     .ok
 
-        mov     ah, 0xA0                ; Generic FDC error
+        mov     ah, 0xA0
         pop     si
         stc
         ret
@@ -950,11 +1154,6 @@ fdc_eval_result7:
         pop     si
         stc
         ret
-.no_am:
-        mov     ah, 0xA0
-        pop     si
-        stc
-        ret
 
 ; fdc_get_eot_gpl: Return standard EOT (AL) and GPL (AH) for sector code N (AL)
 fdc_get_eot_gpl:
@@ -964,15 +1163,40 @@ fdc_get_eot_gpl:
         je      .n2
         cmp     al, 1
         je      .n1
-        ; N == 0 (128 B/sector)
-        mov     ax, 0x071A              ; EOT=26, GPL=0x07
+        mov     ax, 0x071A              ; N=0: EOT=26, GPL=0x07
         ret
-.n1:    ; N == 1 (256 B/sector)
-        mov     ax, 0x0E10              ; EOT=16, GPL=0x0E
+.n1:
+        mov     ax, 0x0E10              ; N=1: EOT=16, GPL=0x0E
         ret
-.n2:    ; N == 2 (512 B/sector: covers 2DD 8/9 sec, 2HC 15 sec, 1.44MB 18 sec)
-        mov     ax, 0x1B12              ; EOT=18, GPL=0x1B
+.n2:
+        ; 640 KB 2DD (ch3): EOT=8 (standard PC-98 2DD); 1 MB (ch2): EOT=18 (covers 1.44MB/2HC)
+        cmp     byte [bp + FDC_DMA_CH], 2
+        je      .n2_1mb
+        mov     ax, 0x2A08              ; 2DD: EOT=8, GPL=0x2A
         ret
-.n3:    ; N == 3 (1024 B/sector: PC-98 2HD 8 sec/track)
-        mov     ax, 0x3508              ; EOT=8, GPL=0x35
+.n2_1mb:
+        mov     ax, 0x1B12              ; 1MB N=2: EOT=18, GPL=0x1B
+        ret
+.n3:
+        mov     ax, 0x3508              ; 2HD: EOT=8, GPL=0x35
+        ret
+
+; fdc_get_fmt_gpl: Return format Gap 3 length in AL for sector code N (AL)
+fdc_get_fmt_gpl:
+        cmp     al, 3
+        je      .fn3
+        cmp     al, 2
+        je      .fn2
+        cmp     al, 1
+        je      .fn1
+        mov     al, 0x1B
+        ret
+.fn1:
+        mov     al, 0x36
+        ret
+.fn2:
+        mov     al, 0x54
+        ret
+.fn3:
+        mov     al, 0x74
         ret

@@ -227,12 +227,22 @@ bios_init_work_area:
         mov     [WA_PRXCRT], bl
         mov     byte [WA_PRXDUPD], 0x10
 
-        ; Disk work area defaults
+        ; Disk & timer/cursor work area defaults
         mov     word [WA_DISK_EQUIP], 0x0000
         mov     byte [WA_DISK_INTL], 0x00
         mov     byte [WA_DISK_SASI_INT], 0x00
         mov     byte [WA_DISK_BOOT], 0x00
         mov     word [WA_TIMER_CNT], 0x0000
+        mov     word [WA_TIMER_RELOAD], 0x0000
+        mov     byte [WA_CSR_DISP], 0x00
+        mov     byte [WA_CSR_BLINK], 0x00
+        mov     byte [WA_CSR_SHAPE], 0x00
+        mov     al, 15
+        test    byte [WA_PRXCRT], 0x40
+        jnz     .csr_lr_ok
+        mov     al, 7
+.csr_lr_ok:
+        mov     [WA_CSR_LR], al
 
         ; Standard ROM table far pointers in BIOS work area
         mov     word [WA_KEY_TBL_PTR + 0], OFF_KEY_TABLE
