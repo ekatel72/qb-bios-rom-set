@@ -263,8 +263,9 @@ hw_init_video:
         mov     al, 0x3B
         out     0x60, al
 
-        ; Slave GDC 15 kHz
+        ; Slave GDC 15 kHz (LR = 0: 1 scanline/row for 200 physical lines)
         mov     si, gdc_sync_s15
+        xor     bl, bl
         call    hw_gdc_slave_init
         jmp     short .video_common
 
@@ -311,8 +312,9 @@ hw_init_video:
         mov     al, 0x7B
         out     0x60, al
 
-        ; Slave GDC 24 kHz
+        ; Slave GDC 24 kHz (LR = 1: 2 scanlines/row default 200-line mode)
         mov     si, gdc_sync_s24
+        mov     bl, 0x01
         call    hw_gdc_slave_init
 
 .video_common:
@@ -465,9 +467,9 @@ hw_gdc_slave_init:
         out     0xA0, al
         call    hw_gdc_slave_wait_empty
 
-        mov     al, 0x4B                ; CSRFORM
+        mov     al, 0x4B                ; CSRFORM (BL = LR: 0 for 15kHz, 1 for 24kHz)
         out     0xA2, al
-        mov     al, 0x01
+        mov     al, bl
         out     0xA0, al
         xor     al, al
         out     0xA0, al

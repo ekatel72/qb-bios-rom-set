@@ -12,21 +12,21 @@
 ;     AH=04h : Sense key press group (AL=0..15 -> AH = [0000:052A + AL])
 ;     AH=05h : Sense & pop key code (non-blocking, BH=01h + AX or BH=00h)
 ;   Text CRT & CG-ROM:
-;     AH=0Ah : Set CRT mode (20/25 lines, 40/80 cols, attr/vline, 8x8/8x16)
-;     AH=0Bh : Sense CRT mode (AL = PRXCRT)
+;     AH=0Ah : Set CRT mode (20/25 lines, 40/80 cols, attr/vline, KAC dot/code)
+;     AH=0Bh : Sense CRT mode (AL = MEMB_CRT_STS_FLAG at 0000:053C)
 ;     AH=0Ch : Text display ON  (Master GDC START 0x0D)
 ;     AH=0Dh : Text display OFF (Master GDC STOP  0x0C)
 ;     AH=0Eh : Set single display scroll area (DX = byte offset)
-;     AH=0Fh : Set multiple display scroll areas (BX:CX table)
-;     AH=10h : Set cursor form/blink (AL bit0=noblink, BL=top/height)
+;     AH=0Fh : Set multiple display scroll areas (BX:CX table, DH=start, DL=cnt)
+;     AH=10h : Set cursor blink mode (AL bit0: 0=blink, 1=steady)
 ;     AH=11h : Cursor display ON
 ;     AH=12h : Cursor display OFF
 ;     AH=13h : Set cursor position (DX = TVRAM byte offset -> Master GDC CSRW)
 ;     AH=14h : Read CG font glyph (DX=char code -> BX:CX buffer via 0xA1-0xA9)
-;     AH=15h : Write CG-RAM gaiji glyph (BX:CX buffer -> DX via 0xA1-0xA9)
 ;     AH=16h : Clear TVRAM (DL=char, DH=attr; strictly protects MSW A3FE0-A3FFF)
 ;     AH=17h : BEEP ON  (port 0x37 <- 0x06)
 ;     AH=18h : BEEP OFF (port 0x37 <- 0x07)
+;     AH=1Ah : Define CG-RAM gaiji glyph (BX:CX buffer -> DX via 0xA1-0xA9)
 ;   Graphics (Slave uPD7220 GDC / Palettes):
 ;     AH=40h : Graphics display ON  (Slave GDC START 0x0D)
 ;     AH=41h : Graphics display OFF (Slave GDC STOP  0x0C)
@@ -109,14 +109,14 @@ int18_handler:
         je      i18_crt_csr_pos
         cmp     al, 0x14
         je      i18_cg_read
-        cmp     al, 0x15
-        je      i18_cg_write
         cmp     al, 0x16
         je      i18_tvram_init
         cmp     al, 0x17
         je      i18_beep_on
         cmp     al, 0x18
         je      i18_beep_off
+        cmp     al, 0x1A
+        je      i18_cg_write
 
         ; --- Graphics functions (40h..4Ah) ---
         cmp     al, 0x40
@@ -268,19 +268,6 @@ i18_crt_set_mode:
 .sts_15k:
         mov     [0x053C], al
 
-        ; Update PRXCRT (0000:054C) preserving bits 6,5,4,2,1,0
-        mov     al, [WA_PRXCRT]
-        and     al, 0x77                ; Keep bits 6,5,4,2,1,0; clear bit 7 (lines) & bit 3 (cols)
-        test    bl, 0x01                ; bit 0 = 1 -> 20 lines
-        jz      .lines_25
-        or      al, 0x80
-.lines_25:
-        test    bl, 0x02                ; bit 1 = 0 -> 80 cols
-        jnz     .cols_40
-        or      al, 0x08
-.cols_40:
-        mov     [WA_PRXCRT], al
-
         ; Update Mode FF1 (port 0x68):
         ;   bit 0 (0x00/0x01): vertical line (AL bit2=0 -> 0x00) vs attr (AL bit2=1 -> 0x01)
         mov     al, 0x00
@@ -314,28 +301,39 @@ i18_crt_set_mode:
 .ff1_kac:
         out     0x68, al
 
-        ; Update CRTC line height & Master GDC pitch/CSRFORM for 20 vs 25 lines
-        mov     cl, 15                  ; 25 lines @ 24kHz -> 16 dots/char (BL=15, CL=16)
+        ; Update CRTC parameters (PL/BL/CL) for 20 vs 25 lines:
+        ;   24 kHz 25L: PL=0,  BL=15, CL=16, LR=15
+        ;   24 kHz 20L: PL=30, BL=17, CL=16, LR=15 (2-dot top/bottom margin)
+        ;   15 kHz 25L: PL=0,  BL=7,  CL=8,  LR=7
+        ;   15 kHz 20L: PL=31, BL=8,  CL=8,  LR=7
         test    byte [WA_PRXCRT], 0x40  ; 24 kHz?
-        jnz     .chk_20l
-        mov     cl, 7                   ; 15 kHz -> 8 dots/char (BL=7, CL=8)
-.chk_20l:
+        jnz     .crtc_24k
+        mov     dl, 0                   ; PL = 0
+        mov     dh, 7                   ; BL = 7
+        mov     cl, 8                   ; CL = 8
+        mov     ch, 7                   ; LR = 7
         test    bl, 0x01                ; 20 lines?
         jz      .prog_crtc
-        cmp     cl, 15
-        jne     .l20_15k
-        mov     cl, 19                  ; 20 lines @ 24kHz -> 20 dots/char
+        mov     dl, 31                  ; PL = 31 (-1 mod 32)
+        mov     dh, 8                   ; BL = 8
         jmp     short .prog_crtc
-.l20_15k:
-        mov     cl, 9                   ; 20 lines @ 15kHz -> 10 dots/char
+.crtc_24k:
+        mov     dl, 0                   ; PL = 0
+        mov     dh, 15                  ; BL = 15
+        mov     cl, 16                  ; CL = 16
+        mov     ch, 15                  ; LR = 15
+        test    bl, 0x01                ; 20 lines?
+        jz      .prog_crtc
+        mov     dl, 30                  ; PL = 30 (-2 mod 32)
+        mov     dh, 17                  ; BL = 17
 .prog_crtc:
-        xor     al, al
-        out     0x70, al                ; PL = 0
+        mov     al, dl
+        out     0x70, al                ; PL
+        mov     al, dh
+        out     0x72, al                ; BL
         mov     al, cl
-        out     0x72, al                ; BL = lines - 1
-        inc     al
-        out     0x74, al                ; CL = lines
-        mov     [WA_CSR_LR], cl         ; Save lines-per-row for CSRFORM
+        out     0x74, al                ; CL
+        mov     [WA_CSR_LR], ch         ; Save lines-per-row for CSRFORM
 
         ; Master GDC PITCH = 80 words (standard 80-col memory stride)
         call    i18_gdc_m_wait
@@ -361,7 +359,6 @@ i18_crt_get_mode:
 
 ; AH=0Ch: Text display ON
 i18_crt_disp_on:
-        or      byte [WA_PRXCRT], 0x02
         call    i18_gdc_m_wait
         mov     al, 0x0D                ; Master GDC START
         out     0x62, al
@@ -370,7 +367,6 @@ i18_crt_disp_on:
 
 ; AH=0Dh: Text display OFF
 i18_crt_disp_off:
-        and     byte [WA_PRXCRT], 0xFD
         call    i18_gdc_m_wait
         mov     al, 0x0C                ; Master GDC STOP
         out     0x62, al
@@ -380,54 +376,95 @@ i18_crt_disp_off:
 ; AH=0Eh: Set single display area (DX = TVRAM byte offset)
 i18_crt_single_area:
         call    i18_gdc_m_wait
-        mov     al, 0x70                ; SCROLL
+        mov     al, 0x70                ; SCROLL partition 0
         out     0x62, al
         mov     ax, [bp + I18_DX]
         shr     ax, 1                   ; Word offset
         out     0x60, al                ; SAD1 low
         mov     al, ah
         out     0x60, al                ; SAD1 high
-        mov     al, 0xF0                ; SL1 low (400 lines = 0x190 -> 0xF0 + 0x1F)
+        test    byte [WA_PRXCRT], 0x40  ; 24 kHz (400L) vs 15 kHz (200L)?
+        jz      .single_15k
+        mov     al, 0x00                ; SL1 = 400 (0x190 << 4 = 0x1900)
         out     0x60, al
-        mov     al, 0x1F
+        mov     al, 0x19
         out     0x60, al
+        jmp     short .single_done
+.single_15k:
+        mov     al, 0x80                ; SL1 = 200 (0x0C8 << 4 = 0x0C80)
+        out     0x60, al
+        mov     al, 0x0C
+        out     0x60, al
+.single_done:
         call    i18_gdc_m_wait
         jmp     int18_done
 
-; AH=0Fh: Set multiple display areas (BX:CX -> 4-byte records, max 4 areas)
+; AH=0Fh: Set multiple display areas
+; Input : BX:CX -> 4-byte records [start_byte_offset:u16, char_lines:u16]
+;         DH    = starting partition index (0..3)
+;         DL    = number of partitions to update (1..4)
 i18_crt_multi_area:
+        ; Ignored in 20-line mode (matches PC-9801 BIOS behavior)
+        test    byte [0x053C], 0x01
+        jnz     int18_done
+
+        mov     dx, [bp + I18_DX]       ; DH = start index, DL = count
+        cmp     dh, 4
+        jae     int18_done
+        or      dl, dl
+        jz      int18_done
+        mov     al, 4
+        sub     al, dh                  ; Max remaining partitions (1..4)
+        cmp     dl, al
+        jbe     .cnt_ok
+        mov     dl, al
+.cnt_ok:
+        ; Compute uPD7220 SCROLL opcode = 0x70 + (DH * 4)
+        mov     al, dh
+        shl     al, 1
+        shl     al, 1
+        add     al, 0x70
+
         call    i18_gdc_m_wait
-        mov     al, 0x70                ; SCROLL
-        out     0x62, al
+        out     0x62, al                ; SCROLL starting at partition DH
+
+        ; Shift count for converting character rows to GDC SL field (scanlines << 4):
+        ;   24 kHz (16 scanlines/row): (rows * 16) << 4 = rows << 8
+        ;   15 kHz ( 8 scanlines/row): (rows *  8) << 4 = rows << 7
+        mov     bl, 7
+        test    byte [WA_PRXCRT], 0x40
+        jz      .shift_ok
+        mov     bl, 8
+.shift_ok:
         mov     es, [bp + I18_BX]
         mov     si, [bp + I18_CX]
-        mov     cx, 4
+        xor     cx, cx
+        mov     cl, dl                  ; Loop count = partitions to write
 .area_loop:
-        mov     ax, [es:si]             ; Start byte offset
-        shr     ax, 1
+        push    cx
+        mov     ax, [es:si]             ; Start TVRAM byte offset
+        shr     ax, 1                   ; Word address
         out     0x60, al
         mov     al, ah
         out     0x60, al
-        mov     ax, [es:si + 2]         ; Line count
-        shl     ax, 1
-        shl     ax, 1
-        shl     ax, 1
-        shl     ax, 1                   ; Encode into GDC SL field (bits 4..13)
+        mov     ax, [es:si + 2]         ; Character row count
+        mov     cl, bl                  ; 8 (24kHz) or 7 (15kHz)
+        shl     ax, cl                  ; Encode (rows * dots_per_row) << 4
         out     0x60, al
         mov     al, ah
-        or      al, 0x10                ; IM/WD default
         out     0x60, al
         add     si, 4
+        pop     cx
         loop    .area_loop
+        call    i18_gdc_m_wait
         jmp     int18_done
 
-; AH=10h: Set cursor form (AL bit0: 0=blink, 1=steady; BL: height/start)
+; AH=10h: Set cursor blink mode (AL bit0: 0=blink, 1=steady)
 i18_crt_csr_form:
         mov     al, [bp + I18_AX]       ; AL bit 0: 0=blink, 1=steady
         and     al, 0x01
         mov     [WA_CSR_BLINK], al
-        mov     al, [bp + I18_BX]       ; BL: cursor top/height hint
-        mov     [WA_CSR_SHAPE], al
+        mov     byte [WA_CSR_SHAPE], 0  ; Full block cursor (BL is not a parameter)
         call    i18_apply_csrform
         jmp     int18_done
 
@@ -556,7 +593,11 @@ i18_cg_read:
         inc     cl
         cmp     cl, 8
         jb      .ank8_loop
-        mov     al, 0x07                ; Restore 8x16 ANK (Mode FF1 bit 3 = 1)
+        mov     al, 0x06                ; Restore ANK height from CRT mode
+        test    byte [WA_PRXCRT], 0x40
+        jz      .ank8_restore_ok
+        mov     al, 0x07                ; 24 kHz: restore 8x16 ANK
+.ank8_restore_ok:
         out     0x68, al
         jmp     short .cg_read_done
 
@@ -610,11 +651,16 @@ i18_cg_read:
         jb      .kanji_loop
 
 .cg_read_done:
-        mov     al, 0x0A                ; Restore KAC code-access mode (bit 5 = 0)
+        ; Restore KAC mode (Mode FF1 bit 5) from MEMB_CRT_STS_FLAG (0000:053C bit 3)
+        mov     al, 0x0A                ; KAC code-access (bit 5 = 0)
+        test    byte [0x053C], 0x08
+        jz      .cg_read_kac_ok
+        mov     al, 0x0B                ; KAC dot-access (bit 5 = 1)
+.cg_read_kac_ok:
         out     0x68, al
         jmp     int18_done
 
-; AH=15h: Write CG-RAM gaiji glyph via hardware ports (0xA1, 0xA3, 0xA5, 0xA9)
+; AH=1Ah: Define CG-RAM gaiji glyph via hardware ports (0xA1, 0xA3, 0xA5, 0xA9)
 ; Input : BX:CX = source buffer ([width, height, 32B]), DX = JIS gaiji code
 i18_cg_write:
         mov     es, [bp + I18_BX]
@@ -650,7 +696,12 @@ i18_cg_write:
         cmp     cl, 16
         jb      .gaiji_loop
 
-        mov     al, 0x0A                ; Restore KAC code-access mode
+        ; Restore KAC mode (Mode FF1 bit 5) from MEMB_CRT_STS_FLAG (0000:053C bit 3)
+        mov     al, 0x0A
+        test    byte [0x053C], 0x08
+        jz      .cg_write_kac_ok
+        mov     al, 0x0B
+.cg_write_kac_ok:
         out     0x68, al
         jmp     int18_done
 
@@ -692,6 +743,7 @@ i18_beep_off:
 
 ; AH=40h: Graphics display ON
 i18_gr_disp_on:
+        or      byte [WA_PRXCRT], 0x80  ; PRXCRT bit 7 = graphics display ON
         call    i18_gdc_s_wait
         mov     al, 0x0D                ; Slave GDC START
         out     0xA2, al
@@ -700,6 +752,7 @@ i18_gr_disp_on:
 
 ; AH=41h: Graphics display OFF
 i18_gr_disp_off:
+        and     byte [WA_PRXCRT], 0x7F  ; PRXCRT bit 7 = graphics display OFF
         call    i18_gdc_s_wait
         mov     al, 0x0C                ; Slave GDC STOP
         out     0xA2, al
@@ -707,7 +760,7 @@ i18_gr_disp_off:
         jmp     int18_done
 
 ; AH=42h: Set graphics display area/mode (CH)
-;   CH bits 7..6: 00=200L upper, 01=200L lower, 10=200L upper, 11=400L all
+;   CH bits 7..6: 00=200L lower, 01=200L lower, 10=200L upper, 11=400L all
 ;   CH bit 5    : 0=color, 1=mono
 ;   CH bit 4    : 0=bank 0, 1=bank 1
 i18_gr_set_area:
@@ -729,37 +782,67 @@ i18_gr_set_area:
 .color_ok:
         out     0x68, al
 
-        ; 400-line (CH bits 7..6 == 0xC0 or 15kHz) vs 200-line on Mode FF1 bit 4:
-        ;   0x08 = bit 4 OFF (400-line normal), 0x09 = bit 4 ON (200-line double)
+        ; 24 kHz vs 15 kHz Mode FF1 bit 4 & Slave GDC CSRFORM LR:
+        ;   15 kHz: Mode FF1 bit 4 = 0 (0x08), SL1 = 200 lines (0x0C80)
+        ;   24 kHz + 400L (CH bits 7..6 == 11):
+        ;           Mode FF1 bit 4 = 0 (0x08), Slave CSRFORM LR = 0 (1 scanline/row), SL1 = 400 lines (0x1900)
+        ;   24 kHz + 200L (CH bits 7..6 != 11):
+        ;           Mode FF1 bit 4 = 1 (0x09), Slave CSRFORM LR = 1 (2 scanlines/row), SL1 = 400 lines (0x1900)
+        test    byte [WA_PRXCRT], 0x40  ; 24 kHz monitor?
+        jz      .mode_15k
+
         mov     al, bl
         and     al, 0xC0
         cmp     al, 0xC0
-        je      .mode_400
-        test    byte [WA_PRXCRT], 0x40  ; 24 kHz monitor?
-        jz      .mode_400
-        mov     al, 0x09                ; 200-line (Mode FF1 bit 4 = 1)
+        je      .mode_24k_400
+
+        ; 24 kHz, 200-line vertically doubled mode
+        mov     al, 0x09                ; Mode FF1 bit 4 = 1 (200L double)
         out     0x68, al
+        mov     cl, 0x01                ; Slave GDC CSRFORM LR = 1 (2 lines/row)
+        jmp     short .set_slave_csrform
+
+.mode_24k_400:
+        ; 24 kHz, 400-line full resolution mode
+        mov     al, 0x08                ; Mode FF1 bit 4 = 0 (400L normal)
+        out     0x68, al
+        xor     cl, cl                  ; Slave GDC CSRFORM LR = 0 (1 line/row)
+
+.set_slave_csrform:
+        call    i18_gdc_s_wait
+        mov     al, 0x4B                ; Slave GDC CSRFORM
+        out     0xA2, al
+        mov     al, cl
+        out     0xA0, al                ; LR (0=400L, 1=200L)
+        call    i18_gdc_s_wait
+        mov     cx, 0x1900              ; SL1 = 400 lines (0x190 << 4)
         jmp     short .set_slave_scroll
-.mode_400:
-        mov     al, 0x08                ; 400-line (Mode FF1 bit 4 = 0)
+
+.mode_15k:
+        mov     al, 0x08                ; Mode FF1 bit 4 = 0
         out     0x68, al
+        mov     cx, 0x0C80              ; SL1 = 200 lines (0x0C8 << 4)
 
 .set_slave_scroll:
-        ; Update Slave GDC SCROLL SAD1 (0 for 400L / 200L upper; 8000 for 200L lower)
+        ; Update Slave GDC SCROLL SAD1 + SL1:
+        ;   CH bit 7 == 0 (00/01 = 200L lower half): SAD1 = 200 * 40 = 0x1F40
+        ;   CH bit 7 == 1 (10/11 = 200L upper/400L): SAD1 = 0x0000
         xor     dx, dx
-        mov     al, bl
-        and     al, 0xC0
-        cmp     al, 0x40                ; 01 = 200L lower half
-        jne     .sad_ok
+        test    bl, 0x80
+        jnz     .sad_ok
         mov     dx, 200 * 40            ; 0x1F40 word offset
 .sad_ok:
         call    i18_gdc_s_wait
         mov     al, 0x70                ; Slave GDC SCROLL
         out     0xA2, al
         mov     al, dl
-        out     0xA0, al
+        out     0xA0, al                ; SAD1 low
         mov     al, dh
-        out     0xA0, al
+        out     0xA0, al                ; SAD1 high
+        mov     al, cl
+        out     0xA0, al                ; SL1 low nibble << 4
+        mov     al, ch
+        out     0xA0, al                ; SL1 high bits
         call    i18_gdc_s_wait
         jmp     int18_done
 

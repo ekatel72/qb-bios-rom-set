@@ -20,9 +20,9 @@ Runs exclusively on the 100% clean-room 4-ROM QB-BIOS set
          cursor form/ON/OFF/pos (`10h/11h/12h/13h`), TVRAM clear (`16h` with
          Memory Switch protection), BEEP ON/OFF (`17h/18h`)
        - CG-ROM read (`AH=14h` ANK & JIS Kanji) and CG-RAM gaiji round-trip
-         (`AH=15h` + `AH=14h`)
-       - Graphics display ON/OFF (`40h/41h`), mode/bank (`42h`), digital
-         palette (`43h`)
+         (`AH=1Ah` + `AH=14h`)
+       - Graphics display ON/OFF (`40h/41h`), mode/bank/CSRFORM/SCROLL (`42h`),
+         digital palette (`43h`), and text scroll areas (`0Eh/0Fh`)
   4) Calendar RTC & Interval Timer (`INT 08h` & `INT 1Ch`):
        - `AH=00h` read (`1995-01-01T12:34:56` -> `95 10 01 12 34 56`)
        - `AH=01h` write + readback round-trip
@@ -354,11 +354,11 @@ def test_int18_crt_cg_graphics(
             0xBA, 0x21, 0x30,       # DX = 0x3021
             0xB4, 0x14, 0xCD, 0x18,
 
-            # 4. AH=15h Write gaiji 0x7621 from 1000:0300, then AH=14h readback -> 1000:0340
+            # 4. AH=1Ah Define gaiji 0x7621 from 1000:0300, then AH=14h readback -> 1000:0340
             0xBB, 0x00, 0x10,
             0xB9, 0x00, 0x03,
             0xBA, 0x21, 0x76,       # DX = 0x7621 (gaiji range)
-            0xB4, 0x15, 0xCD, 0x18,
+            0xB4, 0x1A, 0xCD, 0x18,
             0xBB, 0x00, 0x10,
             0xB9, 0x40, 0x03,
             0xBA, 0x21, 0x76,
@@ -368,15 +368,26 @@ def test_int18_crt_cg_graphics(
             0xBA, 0x2A, 0xA1,
             0xB4, 0x16, 0xCD, 0x18,
 
-            # 6. AH=13h Set cursor position DX=0x0140 (word addr 0x00A0), AH=11h cursor ON
+            # 6. AH=10h (AL=0, non-zero BL=0x98 must NOT force underline), AH=13h pos, AH=11h ON
+            0xB0, 0x00,
+            0xBB, 0x98, 0x35,
+            0xB4, 0x10, 0xCD, 0x18,
             0xBA, 0x40, 0x01,
             0xB4, 0x13, 0xCD, 0x18,
             0xB4, 0x11, 0xCD, 0x18,
 
-            # 7. AH=40h Graphics ON, AH=42h 400L bank 1 (CH=0xD0), AH=43h palette from 1000:0380
-            0xB4, 0x40, 0xCD, 0x18,
-            0xB5, 0xD0,             # mov ch, 0xD0
+            # 6b. AH=0Fh Set 2 text scroll areas (20L + 5L) from 1000:03A0 (DH=0, DL=2)
+            0xBB, 0x00, 0x10,
+            0xB9, 0xA0, 0x03,
+            0xBA, 0x02, 0x00,
+            0xB4, 0x0F, 0xCD, 0x18,
+
+            # 7. AH=42h 200L lower (CH=0x00) -> then 400L bank 1 (CH=0xD0), AH=40h ON, AH=43h palette
+            0xB5, 0x00,             # mov ch, 0x00 (200L lower)
             0xB4, 0x42, 0xCD, 0x18,
+            0xB5, 0xD0,             # mov ch, 0xD0 (400L bank 1)
+            0xB4, 0x42, 0xCD, 0x18,
+            0xB4, 0x40, 0xCD, 0x18,
             0xBB, 0x80, 0x03,
             0xB4, 0x43, 0xCD, 0x18,
 
@@ -394,6 +405,8 @@ def test_int18_crt_cg_graphics(
                 # UCWTBL at 1000:0380: 4B header + GBCPC[0..3] = [0x67, 0x45, 0x23, 0x01]
                 # -> c0=0,c1=1,c2=2,c3=3,c4=4,c5=5,c6=6,c7=7 => degpal = [0x04, 0x15, 0x26, 0x37]
                 0x10380: bytes([0, 0, 0, 0, 0x67, 0x45, 0x23, 0x01]),
+                # AH=0Fh 2-area table at 1000:03A0: (0x0000, 20 rows), (0x0D20, 5 rows)
+                0x103A0: struct.pack("<HHHH", 0x0000, 20, 0x0D20, 5),
             },
         )
 
@@ -410,25 +423,60 @@ def test_int18_crt_cg_graphics(
         )
 
         gaiji_rb = emu.mem.read_phys(0x10340, 34)
-        assert gaiji_rb == gaiji_pat, "INT 18h AH=15h/14h gaiji write/readback mismatch!"
+        assert gaiji_rb == gaiji_pat, "INT 18h AH=1Ah/14h gaiji write/readback mismatch!"
 
         # TVRAM filled with '*' & attr 0xA1, while Memory Switch A3FE0-A3FFF preserved
         assert emu.mem.read_phys(0xA0000, 2) == b"\x2a\x00"
         assert emu.mem.read_phys(0xA2000, 2) == b"\xa1\x00"
         assert list(snap.sys_io.memsw) == list(DEFAULT_MEMSW), "INT 18h AH=16h clobbered MSW!"
 
-        # Cursor & Graphics state verified in hardware snapshot
+        # Cursor, text scroll areas & Graphics state verified in hardware snapshot
         assert int(snap.gdc.master.csrw) == 0x00A0
         assert (int(snap.gdc.master.csrform[0]) & 0x80) != 0
+        assert int(snap.gdc.master.csrform[1]) == 0, (
+            f"AH=10h must ignore BL and keep block cursor top=0, got {int(snap.gdc.master.csrform[1])}"
+        )
+        assert [int(x) for x in snap.gdc.master.scroll[:8]] == [0, 0, 0, 20, 144, 6, 0, 5], (
+            f"AH=0Fh Master GDC scroll mismatch: {[int(x) for x in snap.gdc.master.scroll[:8]]}"
+        )
         assert bool(snap.gdc.slave.display_enabled)
+        assert (emu.mem.read_phys(0x054C, 1)[0] & 0x80) != 0, "AH=40h must set PRXCRT bit 7"
         assert int(snap.gdc.disp_bank) == 1
         assert (int(snap.gdc.mode_ff1) & 0x10) == 0, "AH=42h 400-line mode must clear Mode FF1 bit 4"
+        assert int(snap.gdc.slave.csrform[0]) == 0, (
+            f"AH=42h 400-line mode must set Slave GDC CSRFORM LR=0, got {int(snap.gdc.slave.csrform[0])}"
+        )
+        assert [int(x) for x in snap.gdc.slave.scroll[:4]] == [0, 0, 0, 25], (
+            f"AH=42h 400-line Slave GDC scroll mismatch: {[int(x) for x in snap.gdc.slave.scroll[:4]]}"
+        )
         assert [int(x) for x in snap.gdc.degpal] == [0x04, 0x15, 0x26, 0x37], (
             f"AH=43h UCWTBL GBCPC palette mismatch: {[hex(int(x)) for x in snap.gdc.degpal]}"
         )
         assert bool(snap.ppi.beep_muted)
 
-    print("[PASS] 3. INT 18h CRT/cursor/TVRAM/MSW-protect, CG-ROM/gaiji (AH=14h/15h) & Graphics")
+    # Also verify AH=42h 200-line lower half (CH=0x00) sets Slave CSRFORM LR=1 & SAD1=0x1F40
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_2HD_IMG,
+        cpu="v30",
+    ) as emu:
+        stub_200 = bytes([
+            0xB5, 0xC0, 0xB4, 0x42, 0xCD, 0x18,  # 400L first (LR=0)
+            0xB5, 0x00, 0xB4, 0x42, 0xCD, 0x18,  # 200L lower (LR=1, SAD1=0x1F40)
+            0xB4, 0x40, 0xCD, 0x18,              # Graphics ON (flushes FIFO)
+            0xF4,
+        ])
+        snap2 = _run_stub_after_ipl(emu, stub_200)
+        assert (int(snap2.gdc.mode_ff1) & 0x10) != 0, "AH=42h 200-line mode must set Mode FF1 bit 4"
+        assert int(snap2.gdc.slave.csrform[0]) == 1, "AH=42h 200-line mode must set Slave GDC CSRFORM LR=1"
+        assert [int(x) for x in snap2.gdc.slave.scroll[:4]] == [0x40, 0x1F, 0x00, 0x19], (
+            f"AH=42h 200L lower Slave GDC scroll mismatch: {[int(x) for x in snap2.gdc.slave.scroll[:4]]}"
+        )
+
+    print("[PASS] 3. INT 18h CRT/cursor/scroll/TVRAM/MSW-protect, CG-ROM/gaiji (AH=14h/1Ah) & Graphics")
 
 
 def test_int1c_rtc_and_timer(
