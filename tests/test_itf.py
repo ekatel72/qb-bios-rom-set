@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 3 verification test suite for `build/qb_itf.rom` (32 KB ITF ROM).
+"""Verification test suite for `build/qb_itf.rom` (32 KB ITF ROM).
 
 Verifies:
   1) Exact binary size (0x8000 / 32,768 bytes), reset vector at +0x7FF0
@@ -509,7 +509,7 @@ def test_os_boot_matrix(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Phase 3 verification suite for qb_itf.rom.")
+    parser = argparse.ArgumentParser(description="Verification suite for qb_itf.rom.")
     parser.add_argument("--itf", type=Path, default=DEFAULT_ITF_ROM)
     parser.add_argument("--font", type=Path, default=DEFAULT_FONT_ROM)
     parser.add_argument("--sound", type=Path, default=DEFAULT_SOUND_ROM)
@@ -526,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     test_resets_and_memsw_protection(args.itf, args.font, args.sound, args.bios)
     test_external_shut0_passthrough(args.itf, args.font, args.sound, args.bios)
     test_os_boot_matrix(args.itf, args.font, args.sound, args.bios)
-    print("\nALL PHASE 3 (qb_itf.rom) VERIFICATION TESTS PASSED.")
+    print("\nALL qb_itf.rom VERIFICATION TESTS PASSED.")
     return 0
 
 

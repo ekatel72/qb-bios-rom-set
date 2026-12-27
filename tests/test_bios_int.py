@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 5 comprehensive verification suite for `build/qb_bios.rom` (4-ROM QB-BIOS).
+"""BIOS INT handler & FreeDOS(98) verification suite for `build/qb_bios.rom` (4-ROM QB-BIOS).
 
 Runs exclusively on the 100% clean-room 4-ROM QB-BIOS set
 (`qb_font.rom` + `qb_sound.rom` + `qb_itf.rom` + `qb_bios.rom`):
@@ -10,11 +10,11 @@ Runs exclusively on the 100% clean-room 4-ROM QB-BIOS set
          `TIME /T` (`12:34:56`)
        - `COPY FDCONFIG.SYS TESTCOPY.TXT` & `TYPE TESTCOPY.TXT` on a temporary
          writable disk copy (end-to-end `INT 1Bh AH=05h` Write Data verification)
-  2) Step 5-1 (`INT 1Bh` Disk BIOS):
+  2) Disk BIOS (`INT 1Bh`):
        - Multi-sector head-crossing read (4096 B across Head 0 -> Head 1)
-       - 64 KB DMA boundary-straddling read (`0x2FE00..0x301FF`)
+       - 64 KB DMA boundary-straddling read (`0x1FE00..0x201FF`)
        - Sense (`AH=04h`), Read ID (`AH=0Ah`), Verify (`AH=01h`)
-  3) Step 5-2 (`INT 09h` & `INT 18h` Keyboard / CRT / CG-ROM / Graphics):
+  3) Keyboard / CRT / CG-ROM / Graphics (`INT 09h` & `INT 18h`):
        - Key press/peek/pop/shift/bitmap (`AH=01h/02h/04h/05h`)
        - CRT mode sense/set (`AH=0Bh/0Ah`), display ON/OFF (`0Ch/0Dh`),
          cursor form/ON/OFF/pos (`10h/11h/12h/13h`), TVRAM clear (`16h` with
@@ -23,11 +23,11 @@ Runs exclusively on the 100% clean-room 4-ROM QB-BIOS set
          (`AH=15h` + `AH=14h`)
        - Graphics display ON/OFF (`40h/41h`), mode/bank (`42h`), digital
          palette (`43h`)
-  4) Step 5-3 (`INT 08h` & `INT 1Ch` Calendar RTC & Interval Timer):
+  4) Calendar RTC & Interval Timer (`INT 08h` & `INT 1Ch`):
        - `AH=00h` read (`1995-01-01T12:34:56` -> `95 10 01 12 34 56`)
        - `AH=01h` write + readback round-trip
        - `AH=02h` one-shot interval timer fires `INT 07h` callback once & masks IRQ0
-  5) Step 5-4 (`INT 1Fh AH=90h` 80286 PM copy, `INT 19h`, `INT 1Ah`):
+  5) Extended Memory & Peripheral BIOS (`INT 1Fh AH=90h`, `INT 19h`, `INT 1Ah`):
        - 257-byte (odd length) round-trip Low RAM -> Extended RAM `0x120000` ->
          Low RAM on i286, plus safe CF=1 error on V30 & unimplemented AH
        - `INT 19h` & `INT 1Ah` safe non-hanging behavior + 3-byte MS-DOS hook prologue
@@ -175,7 +175,7 @@ def test_freedos_full_interactive(
         assert "FreeCom" in scr2, f"1.44MB FreeDOS VER failed:\n{scr2}"
 
     # (c) Writable COPY test on a temporary copy of fd98_2hd.img (verifies INT 1Bh Write Data)
-    with tempfile.TemporaryDirectory(prefix="qb_phase5_copy_") as td:
+    with tempfile.TemporaryDirectory(prefix="qb_bios_copy_") as td:
         tmp_dir = Path(td)
         fd_rw = tmp_dir / "fd98_rw.img"
         shutil.copy2(FD98_2HD_IMG, fd_rw)
@@ -238,14 +238,15 @@ def test_int1b_multi_sector_and_64k_dma_boundary(
         #   C=0, H=0, R=7, N=3 (1024 B/sec), BX=4096 B (4 sectors: H0 R7,8 + H1 R1,2)
         #   Target ES:BP = 2000:0000 (phys 0x20000..0x20FFF)
         #   Expected bytes in 2HD image: sector offset 6*1024 = 0x1800 .. 0x27FF
-        # Test 2: 64 KB DMA boundary-straddling read:
-        #   C=0, H=0, R=1, N=3, BX=1024 B -> ES:BP = 2FE0:0000 (phys 0x2FE00..0x301FF)
-        #   Crosses 0x30000! Must NOT wrap to 0x20000.
+        # Test 2: 64 KB DMA boundary-straddling read (ODD -> EVEN page 0x1FE00..0x201FF):
+        #   C=0, H=0, R=1, N=3, BX=1024 B -> ES:BP = 1FE0:0000 (phys 0x1FE00..0x201FF)
+        #   Crosses 0x20000! Must NOT wrap to 0x00000 (IVT) or 0x10000.
+        #   (Also exercises Mode 3 1MB linear carry on port 0x29, catching 128KB mode wrap bugs.)
         # Test 3: Read ID (AH=4Ah) on C=0, H=0 -> stores CX/DX in 1000:0100..0103
         # Test 4: Sense (AH=04h) on 0x90 (ready, WP) & 0x91 (not ready)
         stub = bytes([
-            # --- Test 1: 4096 B head-crossing read to 2000:0000 ---
-            0xB8, 0x00, 0x20,       # mov ax, 0x2000
+            # --- Test 1: 4096 B head-crossing read to 3000:0000 ---
+            0xB8, 0x00, 0x30,       # mov ax, 0x3000
             0x8E, 0xC0,             # mov es, ax
             0x31, 0xED,             # xor bp, bp
             0xB8, 0x90, 0xD6,       # mov ax, 0xD690 (Seek|MFM|Read, fd0)
@@ -258,12 +259,12 @@ def test_int1b_multi_sector_and_64k_dma_boundary(
             0x89, 0x06, 0x00, 0x01, # mov [0x0100], ax
             0x89, 0x36, 0x02, 0x01, # mov [0x0102], si
 
-            # --- Test 2: 64 KB DMA boundary-straddling read to 2FE0:0000 ---
-            0xB8, 0xE0, 0x2F,       # mov ax, 0x2FE0
+            # --- Test 2: 64 KB DMA boundary-straddling read to 1FE0:0000 (crosses 0x20000) ---
+            0xB8, 0xE0, 0x1F,       # mov ax, 0x1FE0
             0x8E, 0xC0,             # mov es, ax
             0x31, 0xED,             # xor bp, bp
             0xB8, 0x90, 0xD6,       # mov ax, 0xD690
-            0xBB, 0x00, 0x04,       # mov bx, 0x0400 (1024 bytes across 0x30000)
+            0xBB, 0x00, 0x04,       # mov bx, 0x0400 (1024 bytes across 0x20000)
             0xB9, 0x00, 0x03,       # mov cx, 0x0300 (N=3, C=0)
             0xBA, 0x01, 0x00,       # mov dx, 0x0001 (H=0, R=1)
             0xCD, 0x1B,             # int 1Bh
@@ -304,16 +305,15 @@ def test_int1b_multi_sector_and_64k_dma_boundary(
         ax1, fl1, ax2, fl2, ax3, cx3, dx3, fl3, ax4, fl4, ax5, fl5 = struct.unpack("<12H", res_blk)
 
         assert (fl1 & 1) == 0 and (ax1 >> 8) == 0, f"Test 1 failed: AX={ax1:04X} FL={fl1:04X}"
-        got1 = emu.mem.read_phys(0x20000, 0x1000)
+        got1 = emu.mem.read_phys(0x30000, 0x1000)
         assert got1 == disk_bytes[0x1800:0x2800], "4096 B head-crossing read data mismatch!"
 
         assert (fl2 & 1) == 0 and (ax2 >> 8) == 0, f"Test 2 failed: AX={ax2:04X} FL={fl2:04X}"
-        got2 = emu.mem.read_phys(0x2FE00, 0x0400)
+        got2 = emu.mem.read_phys(0x1FE00, 0x0400)
         assert got2 == disk_bytes[0x0000:0x0400], "64 KB DMA boundary-straddling read mismatch!"
-        # Also verify 0x20000 was NOT corrupted by 64 KB DMA wrap-around!
-        assert emu.mem.read_phys(0x20000, 0x1000) == disk_bytes[0x1800:0x2800], (
-            "64 KB DMA boundary read wrapped around and corrupted 0x20000!"
-        )
+        # Also verify IVT at 0x00000 was NOT corrupted by 128 KB DMA wrap-around!
+        ivt1b_seg = struct.unpack("<H", emu.mem.read_phys(0x1B * 4 + 2, 2))[0]
+        assert ivt1b_seg == 0xF800, f"DMA boundary read wrapped into IVT! INT 1Bh seg={ivt1b_seg:04X}"
 
         assert (fl3 & 1) == 0 and (cx3 >> 8) == 3, f"Read ID failed: AX={ax3:04X} CX={cx3:04X}"
         assert (fl4 & 1) == 0 and ((ax4 >> 8) & 0x10) != 0, f"fd0 Sense WP expected: AX={ax4:04X}"
@@ -391,7 +391,9 @@ def test_int18_crt_cg_graphics(
             stub,
             mem_init={
                 0x10300: gaiji_pat,
-                0x10380: bytes([0x37, 0x15, 0x26, 0x04]),
+                # UCWTBL at 1000:0380: 4B header + GBCPC[0..3] = [0x67, 0x45, 0x23, 0x01]
+                # -> c0=0,c1=1,c2=2,c3=3,c4=4,c5=5,c6=6,c7=7 => degpal = [0x04, 0x15, 0x26, 0x37]
+                0x10380: bytes([0, 0, 0, 0, 0x67, 0x45, 0x23, 0x01]),
             },
         )
 
@@ -420,6 +422,10 @@ def test_int18_crt_cg_graphics(
         assert (int(snap.gdc.master.csrform[0]) & 0x80) != 0
         assert bool(snap.gdc.slave.display_enabled)
         assert int(snap.gdc.disp_bank) == 1
+        assert (int(snap.gdc.mode_ff1) & 0x10) == 0, "AH=42h 400-line mode must clear Mode FF1 bit 4"
+        assert [int(x) for x in snap.gdc.degpal] == [0x04, 0x15, 0x26, 0x37], (
+            f"AH=43h UCWTBL GBCPC palette mismatch: {[hex(int(x)) for x in snap.gdc.degpal]}"
+        )
         assert bool(snap.ppi.beep_muted)
 
     print("[PASS] 3. INT 18h CRT/cursor/TVRAM/MSW-protect, CG-ROM/gaiji (AH=14h/15h) & Graphics")
@@ -576,10 +582,15 @@ def test_int1f_int19_int1a(
         assert (ax19 >> 8) == 0, f"INT 19h AH=04h expected AH=0, got {ax19:04X}"
         assert (ax1a_init >> 8) == 1 and (ax1a_sense >> 8) == 1, "INT 1Ah printer ready expected AH=1"
 
-        # Verify INT 1Ah vector begins with canonical 3-byte MS-DOS hook prologue (`FB 1E 52`)
+        # Verify INT 1Ah vector begins with canonical 3-byte MS-DOS prologue (`FB 1E 52`)
+        # AND that +0x19 is the direct Printer BIOS entry used by NEC MS-DOS 3.3D / 5.00A IO.SYS.
         i1a_off, i1a_seg = struct.unpack("<HH", emu.mem.read_phys(0x1A * 4, 4))
         assert emu.mem.read_bytes(i1a_seg, i1a_off, 3) == bytes([0xFB, 0x1E, 0x52]), (
             "INT 1Ah must begin with `STI; PUSH DS; PUSH DX` for MS-DOS IO.SYS compatibility"
+        )
+        # +0x19 must NOT be inside the CMT prologue (it starts Printer BIOS dispatch `mov dl, ah`)
+        assert emu.mem.read_bytes(i1a_seg, i1a_off + 0x19, 2) == bytes([0x88, 0xE2]), (
+            "INT 1Ah + 0x19 must be the direct Printer BIOS entry point for NEC MS-DOS IO.SYS"
         )
 
     # (b) On V30, INT 1Fh AH=90h must safely return CF=1 without crashing
@@ -606,7 +617,7 @@ def test_int1f_int19_int1a(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Phase 5 BIOS INT & FreeDOS verification suite.")
+    parser = argparse.ArgumentParser(description="BIOS INT & FreeDOS verification suite.")
     parser.add_argument("--bios", type=Path, default=DEFAULT_BIOS_ROM)
     parser.add_argument("--itf", type=Path, default=DEFAULT_ITF_ROM)
     parser.add_argument("--font", type=Path, default=DEFAULT_FONT_ROM)
@@ -621,7 +632,7 @@ def main(argv: list[str] | None = None) -> int:
     test_int18_crt_cg_graphics(args.bios, args.itf, args.font, args.sound)
     test_int1c_rtc_and_timer(args.bios, args.itf, args.font, args.sound)
     test_int1f_int19_int1a(args.bios, args.itf, args.font, args.sound)
-    print("\nALL PHASE 5 (qb_bios.rom INT & FreeDOS) VERIFICATION TESTS PASSED.")
+    print("\nALL qb_bios.rom INT & FreeDOS VERIFICATION TESTS PASSED.")
     return 0
 
 

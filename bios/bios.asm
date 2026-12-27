@@ -20,7 +20,7 @@
 ;     - CS=0xF800 addressing (`vstart=0x0000`)
 ;     - F800:0000..194F: BIOS runtime handlers (IRQ, INT 1Bh, ext ROM, boot)
 ;     - F800:1950..19FF: LIO compatibility entry table stub (0xF9950)
-;     - F800:1A00..57FF: Extended handlers & Phase 5 INT implementation space
+;     - F800:1A00..57FF: BIOS INT 18h/19h/1Ah/1Ch/1Fh handlers
 ;
 ;   [Section 3: .bios_fd80]   ROM+0x15800..0x17FFF (0xFD800-0xFFFFF, 10 KB)
 ;     - CS=0xFD80 addressing (`vstart=0x0000`)
@@ -136,7 +136,7 @@ lio_compat_entry:
         nop
         %endrep
 
-; Phase 5 BIOS INT implementations placed in the 16 KB space after LIO (F800:1980..57FF)
+; BIOS INT handlers in the 16 KB region after LIO (F800:1980..57FF)
 %include "int18_crt_kbd.asm"
 %include "int1c_rtc_timer.asm"
 %include "int19_rs232.asm"

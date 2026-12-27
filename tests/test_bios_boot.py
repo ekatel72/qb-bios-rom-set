@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 4 verification test suite for `build/qb_bios.rom` (96 KB System BIOS ROM).
+"""Boot & layout verification test suite for `build/qb_bios.rom` (96 KB System BIOS ROM).
 
 Tests 100% clean-room 4-ROM operation (`qb_font.rom` + `qb_sound.rom` +
 `qb_itf.rom` + `qb_bios.rom`, zero real NEC/EPSON ROMs):
@@ -405,7 +405,7 @@ def test_286_shutdown_return(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Phase 4 verification suite for qb_bios.rom.")
+    parser = argparse.ArgumentParser(description="Boot & layout verification suite for qb_bios.rom.")
     parser.add_argument("--bios", type=Path, default=DEFAULT_BIOS_ROM)
     parser.add_argument("--itf", type=Path, default=DEFAULT_ITF_ROM)
     parser.add_argument("--font", type=Path, default=DEFAULT_FONT_ROM)
@@ -421,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
     test_no_disk_int1e(args.bios, args.itf, args.font, args.sound)
     test_work_area_ivt_and_crt_modes(args.bios, args.itf, args.font, args.sound)
     test_286_shutdown_return(args.bios, args.itf, args.font, args.sound)
-    print("\nALL PHASE 4 (qb_bios.rom) VERIFICATION TESTS PASSED.")
+    print("\nALL qb_bios.rom BOOT & LAYOUT VERIFICATION TESTS PASSED.")
     return 0
 
 

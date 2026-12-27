@@ -3,7 +3,7 @@
 ; =============================================================================
 ; Assembled into Section 2 (.bios_f800, CS = 0xF800, after LIO reservation).
 ;
-; Phase 5 Step 5-2 complete clean-room implementation of INT 18h:
+; Clean-room implementation of INT 18h:
 ;   Keyboard:
 ;     AH=00h : Wait for key input (blocking, pops from 0000:0502 ring buffer)
 ;     AH=01h : Peek key buffer (non-blocking, BH=01h + AX or BH=00h)
@@ -255,13 +255,22 @@ i18_kb_pop:
 ; Text CRT Functions (AH = 0Ah .. 13h, 16h .. 18h)
 ; =============================================================================
 
-; AH=0Ah: Set CRT Mode (AL: bit0=20/25 lines, bit1=40/80 cols, bit2=vline/attr, bit3=8x8/8x16)
+; AH=0Ah: Set CRT Mode (AL: bit0=20/25 lines, bit1=40/80 cols, bit2=attr/vline, bit3=KAC dot/code)
 i18_crt_set_mode:
         mov     bl, [bp + I18_AX]       ; Caller AL
 
-        ; Update PRXCRT (0000:054C) preserving bit 6 (24kHz) & bit 1 (disp ON)
+        ; Record MEMB_CRT_STS_FLAG (0000:053C) with bit 7 = 24 kHz flag
+        mov     al, bl
+        and     al, 0x0F
+        test    byte [WA_PRXCRT], 0x40
+        jz      .sts_15k
+        or      al, 0x80
+.sts_15k:
+        mov     [0x053C], al
+
+        ; Update PRXCRT (0000:054C) preserving bits 6,5,4,2,1,0
         mov     al, [WA_PRXCRT]
-        and     al, 0x73                ; Keep bits 6,5,4,1,0
+        and     al, 0x77                ; Keep bits 6,5,4,2,1,0; clear bit 7 (lines) & bit 3 (cols)
         test    bl, 0x01                ; bit 0 = 1 -> 20 lines
         jz      .lines_25
         or      al, 0x80
@@ -270,22 +279,18 @@ i18_crt_set_mode:
         jnz     .cols_40
         or      al, 0x08
 .cols_40:
-        test    bl, 0x04                ; bit 2 = 0 -> attr mode (1 -> vertical line)
-        jnz     .vline_mode
-        or      al, 0x04
-.vline_mode:
         mov     [WA_PRXCRT], al
 
         ; Update Mode FF1 (port 0x68):
-        ;   bit 0 (0x00/0x01): vertical line (0) vs attr/semi-graph (1)
-        mov     al, 0x01
+        ;   bit 0 (0x00/0x01): vertical line (AL bit2=0 -> 0x00) vs attr (AL bit2=1 -> 0x01)
+        mov     al, 0x00
         test    bl, 0x04
         jz      .ff1_attr
-        mov     al, 0x00
+        mov     al, 0x01
 .ff1_attr:
         out     0x68, al
 
-        ;   bit 2 (0x04/0x05): 80 cols (0) vs 40 cols (1)
+        ;   bit 2 (0x04/0x05): 80 cols (0x04) vs 40 cols (0x05)
         mov     al, 0x04
         test    bl, 0x02
         jz      .ff1_80
@@ -293,12 +298,20 @@ i18_crt_set_mode:
 .ff1_80:
         out     0x68, al
 
-        ;   bit 3 (0x06/0x07): 8x8 ANK (0) vs 8x16 ANK (1)
-        mov     al, 0x07
-        test    bl, 0x08
-        jz      .ff1_16
+        ;   bit 3 (0x06/0x07): 15 kHz 8x8 ANK (0x06) vs 24 kHz 8x16 ANK (0x07)
         mov     al, 0x06
-.ff1_16:
+        test    byte [WA_PRXCRT], 0x40
+        jz      .ff1_font
+        mov     al, 0x07
+.ff1_font:
+        out     0x68, al
+
+        ;   bit 5 (0x0A/0x0B): KAC code access (AL bit3=0 -> 0x0A) vs dot access (0x0B)
+        mov     al, 0x0A
+        test    bl, 0x08
+        jz      .ff1_kac
+        mov     al, 0x0B
+.ff1_kac:
         out     0x68, al
 
         ; Update CRTC line height & Master GDC pitch/CSRFORM for 20 vs 25 lines
@@ -335,32 +348,14 @@ i18_crt_set_mode:
         call    i18_apply_csrform
         jmp     int18_done
 
-; AH=0Bh: Sense CRT Mode -> AL in INT 18h AH=0Ah/0Bh format:
-;   bit 7 (0x80): 1 = 24 kHz high-res CRT (from PRXCRT bit 6)
-;   bit 3 (0x08): 0 = 8x16 Kanji mode, 1 = 8x8 ANK
-;   bit 2 (0x04): 1 = attribute mode, 0 = vertical line mode (from PRXCRT bit 2)
-;   bit 1 (0x02): 0 = 80 cols, 1 = 40 cols (inverted PRXCRT bit 3)
-;   bit 0 (0x01): 0 = 25 lines, 1 = 20 lines (from PRXCRT bit 7)
-; Example: PRXCRT=0x4F (24kHz, 80col, 25lines, attr) -> AL=0x84.
+; AH=0Bh: Sense CRT Mode -> AL = MEMB_CRT_STS_FLAG (0000:053C)
+;   bit 7 (0x80): 1 = 24 kHz high-res CRT
+;   bit 3 (0x08): 0 = KAC code access, 1 = dot access
+;   bit 2 (0x04): 1 = attribute mode, 0 = vertical line mode
+;   bit 1 (0x02): 0 = 80 cols, 1 = 40 cols
+;   bit 0 (0x01): 0 = 25 lines, 1 = 20 lines
 i18_crt_get_mode:
-        mov     bl, [WA_PRXCRT]
-        xor     al, al
-        test    bl, 0x40                ; PRXCRT bit 6 -> AL bit 7 (24 kHz)
-        jz      .s_15k
-        or      al, 0x80
-.s_15k:
-        test    bl, 0x04                ; PRXCRT bit 2 -> AL bit 2 (attr)
-        jz      .s_vline
-        or      al, 0x04
-.s_vline:
-        test    bl, 0x08                ; PRXCRT bit 3 (1=80col) -> AL bit 1 (0=80col)
-        jnz     .s_80col
-        or      al, 0x02
-.s_80col:
-        test    bl, 0x80                ; PRXCRT bit 7 (1=20lines) -> AL bit 0 (1=20lines)
-        jz      .s_25l
-        or      al, 0x01
-.s_25l:
+        mov     al, [0x053C]
         mov     [bp + I18_AX], al
         jmp     int18_done
 
@@ -712,12 +707,11 @@ i18_gr_disp_off:
         jmp     int18_done
 
 ; AH=42h: Set graphics display area/mode (CH)
-;   CH bits 7..6: 00=200L mono, 01=200L lower, 10=200L upper, 11=400L color
+;   CH bits 7..6: 00=200L upper, 01=200L lower, 10=200L upper, 11=400L all
 ;   CH bit 5    : 0=color, 1=mono
 ;   CH bit 4    : 0=bank 0, 1=bank 1
 i18_gr_set_area:
         mov     bl, [bp + I18_CX + 1]   ; Caller CH
-        mov     [WA_PRXDUPD], bl
 
         ; Display bank select (port 0xA4): bit 4 of CH -> bit 0 of port 0xA4
         xor     al, al
@@ -735,30 +729,79 @@ i18_gr_set_area:
 .color_ok:
         out     0x68, al
 
-        ; 400-line (CH bits 7..6 == 0xC0) vs 200-line mode on Mode FF1 bit 4 (0x08/0x09)
+        ; 400-line (CH bits 7..6 == 0xC0 or 15kHz) vs 200-line on Mode FF1 bit 4:
+        ;   0x08 = bit 4 OFF (400-line normal), 0x09 = bit 4 ON (200-line double)
         mov     al, bl
         and     al, 0xC0
         cmp     al, 0xC0
-        jne     .mode_200
-        mov     al, 0x09                ; 400-line (non-interleaved)
+        je      .mode_400
+        test    byte [WA_PRXCRT], 0x40  ; 24 kHz monitor?
+        jz      .mode_400
+        mov     al, 0x09                ; 200-line (Mode FF1 bit 4 = 1)
         out     0x68, al
-        jmp     int18_done
-.mode_200:
-        mov     al, 0x08                ; 200-line
+        jmp     short .set_slave_scroll
+.mode_400:
+        mov     al, 0x08                ; 400-line (Mode FF1 bit 4 = 0)
         out     0x68, al
+
+.set_slave_scroll:
+        ; Update Slave GDC SCROLL SAD1 (0 for 400L / 200L upper; 8000 for 200L lower)
+        xor     dx, dx
+        mov     al, bl
+        and     al, 0xC0
+        cmp     al, 0x40                ; 01 = 200L lower half
+        jne     .sad_ok
+        mov     dx, 200 * 40            ; 0x1F40 word offset
+.sad_ok:
+        call    i18_gdc_s_wait
+        mov     al, 0x70                ; Slave GDC SCROLL
+        out     0xA2, al
+        mov     al, dl
+        out     0xA0, al
+        mov     al, dh
+        out     0xA0, al
+        call    i18_gdc_s_wait
         jmp     int18_done
 
-; AH=43h: Set digital 8-color palette (DS:BX -> 4 bytes for 0xA8, 0xAA, 0xAC, 0xAE)
+; AH=43h: Set digital 8-color palette from UCWTBL at DS:BX (GBCPC at +4..+7)
+;   GBCPC[0] (+4): hi=color6, lo=color7   GBCPC[1] (+5): hi=color4, lo=color5
+;   GBCPC[2] (+6): hi=color2, lo=color3   GBCPC[3] (+7): hi=color0, lo=color1
+;   Hardware ports: 0xA8=(c3<<4)|c7, 0xAA=(c1<<4)|c5, 0xAC=(c2<<4)|c6, 0xAE=(c0<<4)|c4
 i18_gr_set_pal:
         mov     es, [bp + I18_DS]       ; Caller DS
-        mov     si, [bp + I18_BX]       ; Caller BX
-        mov     al, [es:si + 0]
+        mov     si, [bp + I18_BX]       ; Caller BX (UCWTBL)
+        mov     cl, 4
+
+        ; Port 0xA8 (degpal[3]): (c3 << 4) | c7
+        mov     al, [es:si + 6]         ; GBCPC[2] lo = c3
+        shl     al, cl
+        mov     ah, [es:si + 4]         ; GBCPC[0] lo = c7
+        and     ah, 0x0F
+        or      al, ah
         out     0xA8, al
-        mov     al, [es:si + 1]
+
+        ; Port 0xAA (degpal[1]): (c1 << 4) | c5
+        mov     al, [es:si + 7]         ; GBCPC[3] lo = c1
+        shl     al, cl
+        mov     ah, [es:si + 5]         ; GBCPC[1] lo = c5
+        and     ah, 0x0F
+        or      al, ah
         out     0xAA, al
-        mov     al, [es:si + 2]
+
+        ; Port 0xAC (degpal[2]): (c2 << 4) | c6
+        mov     al, [es:si + 6]         ; GBCPC[2] hi = c2
+        and     al, 0xF0
+        mov     ah, [es:si + 4]         ; GBCPC[0] hi = c6
+        shr     ah, cl
+        or      al, ah
         out     0xAC, al
-        mov     al, [es:si + 3]
+
+        ; Port 0xAE (degpal[0]): (c0 << 4) | c4
+        mov     al, [es:si + 7]         ; GBCPC[3] hi = c0
+        and     al, 0xF0
+        mov     ah, [es:si + 5]         ; GBCPC[1] hi = c4
+        shr     ah, cl
+        or      al, ah
         out     0xAE, al
         jmp     int18_done
 

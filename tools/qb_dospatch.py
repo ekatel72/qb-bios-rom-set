@@ -400,6 +400,7 @@ class PatternRule:
     expected_unpatched: bytes
     patch_bytes: bytes
     already_patched_checks: tuple[tuple[int, bytes, str], ...]
+    unpatched_fail_checks: tuple[tuple[int, bytes], ...] = ()
 
 
 def _parse_pattern(spec: str) -> tuple[Optional[int], ...]:
@@ -413,7 +414,7 @@ NEC_CHECK_RULES: tuple[PatternRule, ...] = (
     PatternRule(
         name="nec-msdos-33d-500a-rom-check",
         description=(
-            "NEC MS-DOS 3.3D / 5.00A IO.SYS ROM check "
+            "NEC MS-DOS 3.3D / 5.00A / 5.00A-H IO.SYS ROM check "
             "(F520:018E + FD80:17C0 + E800:0DE2/0DD8 -> bypass to epilogue)"
         ),
         template=_parse_pattern(
@@ -428,8 +429,11 @@ NEC_CHECK_RULES: tuple[PatternRule, ...] = (
             # +0x33 Check 3 & 4: E800:0DE2 & E800:0DD8 (0x25 bytes)
             "B8 00 E8 8E C0 90 BE ?? ?? BF E2 0D B9 25 00 51 F3 A6 59 74 12 "
             "BE ?? ?? 90 BF D8 0D F3 A6 74 07 "
-            # +0x53 fail jump slot (90*4 + EB ?? + 90 unpatched; 90*7 if SIP-patched)
-            "90 90 90 90 ?? ?? 90 "
+            # +0x53 fail jump slot:
+            #   3.3D / 5.00A   : 90 90 90 90 EB ?? 90
+            #   5.00A-H        : 90 90 90 90 90 EB ??
+            #   SIP patched    : 90 90 90 90 90 90 90
+            "90 90 90 90 ?? ?? ?? "
             # +0x5A epilogue
             "9D 5D 5F 5E 5A 59 5B 58 1F 07"
         ),
@@ -438,7 +442,45 @@ NEC_CHECK_RULES: tuple[PatternRule, ...] = (
         patch_bytes=bytes([0xEB, 0x4D]),
         already_patched_checks=(
             (0x0B, bytes([0xEB, 0x4D]), "prologue jump bypass (EB 4D)"),
-            (0x57, bytes([0x90, 0x90]), "SIP fail-jump NOP bypass (90 90)"),
+            (0x57, bytes([0x90, 0x90, 0x90]), "SIP fail-jump NOP bypass (90 90 90)"),
+        ),
+        unpatched_fail_checks=(
+            (0x57, bytes([0xEB])),  # 3.3D / 5.00A: 90*4 + EB xx + 90
+            (0x58, bytes([0xEB])),  # 5.00A-H:      90*5 + EB xx
+        ),
+    ),
+    PatternRule(
+        name="nec-msdos-310-330c-rom-check",
+        description=(
+            "NEC MS-DOS 3.10 / 3.30A-C IO.SYS ROM check "
+            "(mov ax,cs; mov ds,ax variant -> bypass to epilogue)"
+        ),
+        template=_parse_pattern(
+            # +0x00 prologue
+            "06 1E 50 53 51 52 56 57 55 9C FC "
+            # +0x0B patch site (8C C8 8E D8 unpatched / EB 49 90 90 bypassed)
+            "?? ?? ?? ?? "
+            # +0x0F Check 1: F520:018E (0x27 bytes)
+            "BE ?? ?? B8 20 F5 8E C0 BF 8E 01 B9 27 00 F3 A6 75 49 "
+            # +0x21 Check 2: FD80:17C0 (0x10 bytes)
+            "B8 80 FD 8E C0 BE ?? ?? BF C0 17 B9 10 00 F3 A6 74 23 "
+            # +0x33 Check 3 & 4: E800:0DE2 & E800:0DD8 (0x25 bytes)
+            "B8 00 E8 8E C0 BE ?? ?? BF E2 0D B9 25 00 51 56 F3 A6 5E 59 74 0D "
+            "FC BF D8 0D F3 A6 74 05 "
+            # +0x51 fail dispatch (B8 ?? ?? 50 C3 unpatched / 90*5 if NOP-bypassed)
+            "?? ?? ?? ?? ?? "
+            # +0x56 epilogue
+            "9D 5D 5F 5E 5A 59 5B 58 1F 07"
+        ),
+        patch_rel_offset=0x0B,
+        expected_unpatched=bytes([0x8C, 0xC8, 0x8E, 0xD8]),
+        patch_bytes=bytes([0xEB, 0x49, 0x90, 0x90]),
+        already_patched_checks=(
+            (0x0B, bytes([0xEB, 0x49]), "prologue jump bypass (EB 49)"),
+            (0x51, bytes([0x90, 0x90, 0x90, 0x90, 0x90]), "fail-return NOP bypass (90*5)"),
+        ),
+        unpatched_fail_checks=(
+            (0x51, bytes([0xB8])),  # mov ax, fail_addr; push ax; ret
         ),
     ),
 )
@@ -476,6 +518,11 @@ def scan_iosys(data: bytes) -> list[PatchMatch]:
                     already = desc
                     break
 
+            fail_ok = not rule.unpatched_fail_checks or any(
+                data[pos + rel : pos + rel + len(sig)] == sig
+                for rel, sig in rule.unpatched_fail_checks
+            )
+
             if already is not None:
                 matches.append(
                     PatchMatch(
@@ -488,7 +535,7 @@ def scan_iosys(data: bytes) -> list[PatchMatch]:
                 )
             elif (
                 data[patch_off : patch_off + len(rule.expected_unpatched)] == rule.expected_unpatched
-                and data[pos + 0x57] == 0xEB
+                and fail_ok
             ):
                 matches.append(
                     PatchMatch(

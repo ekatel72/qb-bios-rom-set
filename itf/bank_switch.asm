@@ -8,12 +8,10 @@
 ; Entry points:
 ;   1. `itf_bank_switch_to_bios` (normal cold/soft reset completion):
 ;      - Sets BEEP mute, SHUT0=1, SHUT1=0, SS:SP=0030:00FE, DS=0000.
-;      - Uses `JMP FAR FD80:0002` (standard PC-9801 ITF->BIOS entry point).
-;        Note: Real NEC `bios_ux.rom` at `FFFF:0000` (`FD80:0000`) checks only
-;        SHUT0 (bit 7) and re-enables ITF bank whenever SHUT0=1, so entering
-;        `FFFF:0000` with SHUT0=1 would loop back to ITF. Jumping to `FD80:0002`
-;        works cleanly with real NEC BIOS ROMs, NP2 `biosfd80`, and Phase 4
-;        `qb_bios.rom`.
+;      - Uses `JMP FAR FD80:0002` (standard PC-9801 ITF->BIOS entry point,
+;        avoiding a loop with BIOS ROMs that re-enable ITF at FFFF:0000 when
+;        SHUT0=1). Compatible with standard PC-98 BIOS ROMs, NP2 `biosfd80`,
+;        and `qb_bios.rom`.
 ;   2. `itf_bank_switch_warm` (SHUT0=1, SHUT1=0 warm handoff):
 ;      - Preserves RAM & port 0x35 flags, disables ITF bank, jumps to `FD80:0002`.
 ;   3. `itf_bank_switch_shutdown` (external SHUT0=0 shutdown passthrough):

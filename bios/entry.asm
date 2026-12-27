@@ -207,24 +207,19 @@ bios_init_work_area:
         rep     stosw
         mov     byte [WA_KB_SHIFT], 0x00
         mov     byte [0x053B], 0x0F
-        mov     byte [0x053C], 0x84
 
-        ; Default CRT / Display state bytes (0000:054C = PRXCRT, 054D = PRXDUPD)
-        ;   PRXCRT (054Ch):
-        ;     bit 7: 0=25 lines, 1=20 lines (from SW1 bit 0 / GDC)
-        ;     bit 6: 1=24 kHz high-res CRT (port 0x33 bit 3), 0=15 kHz
-        ;     bit 5: 0=color, 1=mono
-        ;     bit 3: 1=80 cols (0=40 cols)
-        ;     bit 2: 1=graphic/attr normal
-        ;     bit 1: 1=text display ON
-        ;     bit 0: 1=KAC/CRT active
+        ; Default CRT / Display state bytes (0000:054C = PRXCRT, 054D = PRXDUPD,
+        ; 053Ch = MEMB_CRT_STS_FLAG returned by INT 18h AH=0Bh)
         mov     bl, 0x0F
+        mov     bh, 0x04                ; 15 kHz default CRT_STS_FLAG (80col, 25l, attr)
         in      al, 0x33
         test    al, 0x08                ; 24 kHz mode?
         jz      .crt_15k
         or      bl, 0x40
+        or      bh, 0x80                ; 24 kHz -> CRT_STS_FLAG = 0x84
 .crt_15k:
         mov     [WA_PRXCRT], bl
+        mov     [0x053C], bh
         mov     byte [WA_PRXDUPD], 0x10
 
         ; Disk & timer/cursor work area defaults
@@ -265,10 +260,7 @@ bios_init_work_area:
 ; -----------------------------------------------------------------------------
 bios_init_pic_masks:
         push    ax
-        ; Master PIC IMR (port 0x02): unmask IRQ1 (bit1) and IRQ7 (bit7) => 0x7D -> 0x3D?
-        ;   bit7=0 (IRQ7 slave), bit6=0? Wait: 0x3D = 0011_1101b (unmasks IRQ1, IRQ6, IRQ7)
-        ;   Actually bit6 is IRQ6 (INT2) and bit7 is IRQ7 (Slave cascade).
-        ;   Unmask IRQ1 (bit1) & IRQ7 (bit7): ~(0x02 | 0x80) = 0x7D.
+        ; Master PIC IMR (port 0x02): unmask IRQ1 (keyboard) & IRQ7 (slave cascade) -> 0x7D
         mov     al, 0x7D
         out     0x02, al
         out     0x5F, al

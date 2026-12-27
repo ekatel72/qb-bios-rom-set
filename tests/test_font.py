@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Phase 1 verification test for `build/qb_font.rom` (V98 CG-ROM format).
+r"""Verification test suite for `build/qb_font.rom` (V98 CG-ROM format).
 
 Verifies:
   1) Exact byte size (0x46800 / 288,768 bytes) and strict zero-fill of gaiji rows (0x56..0x57).
@@ -157,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     verify_binary_layout(args.font)
     print("[2/2] Booting FreeDOS(98) & MS-DOS 3.30D on QuteBee-Debug with qb_font.rom...")
     verify_live_boot(args.font, use_gui=True if args.gui else None, save_dir=args.save_preview)
-    print("PASS: All Phase 1 qb_font.rom checks succeeded.")
+    print("PASS: All qb_font.rom checks succeeded.")
     return 0
 
 

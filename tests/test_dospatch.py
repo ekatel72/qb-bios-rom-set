@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 0.5 end-to-end verification for `tools/qb_dospatch.py`.
+"""End-to-end verification test suite for `tools/qb_dospatch.py`.
 
 Verifies:
   1) CLI inspection (`--check`) & safety guards (no in-place overwrite, no source mutation,
@@ -188,7 +188,7 @@ def _test_cli_and_fdi(tmp_dir: Path) -> Path:
 
 
 def run_all(*, use_gui: bool | None = None) -> None:
-    with tempfile.TemporaryDirectory(prefix="qb_phase05_") as td:
+    with tempfile.TemporaryDirectory(prefix="qb_dospatch_") as td:
         tmp_dir = Path(td)
         patched_dos33d = _test_cli_and_fdi(tmp_dir)
 
@@ -222,11 +222,11 @@ def run_all(*, use_gui: bool | None = None) -> None:
             blank_basic_rom, DOS50_SIP_IMG, expected_ver_substr="5.00", use_gui=use_gui
         )
 
-    print("PASS: All Phase 0.5 qb_dospatch and NEC-stripped ROM boot tests succeeded.")
+    print("PASS: All qb_dospatch and NEC-stripped ROM boot tests succeeded.")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run Phase 0.5 qb_dospatch verification suite.")
+    parser = argparse.ArgumentParser(description="Run qb_dospatch verification suite.")
     parser.add_argument("--gui", action="store_true", help="Run via GUI IPC instead of Headless FFI")
     args = parser.parse_args(argv)
     run_all(use_gui=True if args.gui else None)

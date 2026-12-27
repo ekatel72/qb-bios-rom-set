@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 2 verification test for `build/qb_sound.rom` (Stage 2 Sound BIOS).
+"""Verification test suite for `build/qb_sound.rom` (16 KB Sound BIOS ROM).
 
 Verifies:
   1) Exact binary size (0x4000 / 16,384 bytes), Sound BIOS header at +0x2E00
@@ -12,7 +12,7 @@ Verifies:
          and reaches `Ok` cleanly.
        - Pre-INIT `INT D2h` safety guard returns cleanly via `IRET` preserving
          all registers & SP.
-  3) Stage 2 `INT D2h` Sound BIOS hardware & audio verification:
+  3) `INT D2h` Sound BIOS hardware & audio verification:
        - `AH=00h` INIT: stores `0000:05E0`, preserves caller ring descriptors,
          detects IRQ12 via OPN reg `0x0E`, hooks `INT 14h`.
        - `AH=11h`/`10h` WRITE/READ REG: hardware round-trip on SSG reg `0x00`
@@ -167,7 +167,7 @@ def verify_binary_layout(sound_path: Path) -> bytes:
     return data
 
 
-def verify_n88basic_and_stage2_int_d2(
+def verify_n88basic_and_int_d2(
     sound_path: Path,
     rom_bytes: bytes,
     *,
@@ -486,7 +486,7 @@ def verify_dosbasic_play(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify Phase 2 qb_sound.rom (Stage 2).")
+    parser = argparse.ArgumentParser(description="Verify qb_sound.rom layout and INT D2h Sound BIOS.")
     parser.add_argument("--sound", type=Path, default=DEFAULT_SOUND_ROM)
     parser.add_argument(
         "--font", type=Path, default=DEFAULT_FONT_ROM if DEFAULT_FONT_ROM.is_file() else None
@@ -498,15 +498,15 @@ def main(argv: list[str] | None = None) -> int:
 
     print("[1/5] Checking qb_sound.rom binary layout & Sound BIOS header...")
     rom_bytes = verify_binary_layout(args.sound)
-    print("[2/5] Verifying N88-BASIC SW4=0x08 startup & Stage 2 INT D2h Sound BIOS...")
-    verify_n88basic_and_stage2_int_d2(args.sound, rom_bytes, font_path=args.font, use_gui=use_gui)
+    print("[2/5] Verifying N88-BASIC SW4=0x08 startup & INT D2h Sound BIOS...")
+    verify_n88basic_and_int_d2(args.sound, rom_bytes, font_path=args.font, use_gui=use_gui)
     print("[3/5] Verifying FreeDOS(98) boot with qb_sound.rom...")
     verify_freedos_boot(args.sound, font_path=args.font, use_gui=use_gui)
     print("[4/5] Verifying real game OPNA/86 audio playback without sound_ux.rom...")
     verify_game_opna_audio(args.sound, font_path=args.font, use_gui=use_gui)
     print("[5/5] Verifying MS-DOS N88-BASIC(86) (/E:SOUND) PLAY playback...")
     verify_dosbasic_play(args.sound, font_path=args.font, use_gui=use_gui)
-    print("PASS: All Phase 2 Stage 2 qb_sound.rom checks succeeded.")
+    print("PASS: All qb_sound.rom checks succeeded.")
     return 0
 
 

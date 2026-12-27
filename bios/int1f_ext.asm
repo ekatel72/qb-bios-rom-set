@@ -3,7 +3,7 @@
 ; =============================================================================
 ; Assembled into Section 2 (.bios_f800, CS = 0xF800).
 ;
-; Phase 5 Step 5-4 implementation of INT 1Fh:
+; Clean-room implementation of INT 1Fh:
 ;   AH=90h : 80286 Protected-Mode Extended Memory Block Transfer
 ;            Input : ES:BX = 48-byte (6-entry) GDT supplied by caller:
 ;                              0x00: Dummy

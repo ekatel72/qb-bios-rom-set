@@ -1,9 +1,9 @@
 ; =============================================================================
 ; QB-BIOS Rom Set - PC-9801-26K / 86 Compatible Sound ROM (16 KB / 0xCC000)
 ; =============================================================================
-; Stage 2: Clean-room INT D2h Sound BIOS (OPN 0x0188/0x018A control, IRQ
-; auto-detection, FM/SSG voice & note synthesis, Timer B playback) + safe
-; N88-BASIC(86) CC00:0000 init stub.
+; Clean-room INT D2h Sound BIOS (OPN 0x0188/0x018A control, IRQ auto-detection,
+; FM/SSG voice & note synthesis, Timer B playback) + safe N88-BASIC(86)
+; CC00:0000 init entry.
 ;
 ; Memory layout (16,384 bytes / 0x4000, mapped at 0xCC000-0xCFFFF):
 ;   +0x0000 (CC00:0000): N88-BASIC(86) extension init entry (CALL FAR when
@@ -111,7 +111,7 @@ sound_rom_basic_init:
 ; +0x3FC0: Clean-room identification banner (no third-party copyright strings)
 ; -----------------------------------------------------------------------------
 sound_rom_id:
-        db      "QB-BIOS SOUND ROM v0.2 (STAGE2)", 0
+        db      "QB-BIOS SOUND ROM v0.2 (CLEAN-ROOM)", 0
 
 ; -----------------------------------------------------------------------------
 ; Pad remainder to exact 16 KB (0x4000 bytes) with 0xFF

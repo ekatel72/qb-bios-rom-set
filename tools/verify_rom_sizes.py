@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify PC-9801 ROM image sizes for QB-BIOS Rom Set.
 
-Expected sizes (from bios_rom_plan.txt):
+Expected sizes:
   - font  (qb_font.rom)  : 0x46800 (288,768 bytes)
   - sound (qb_sound.rom) : 0x04000 ( 16,384 bytes)
   - itf   (qb_itf.rom)   : 0x08000 ( 32,768 bytes)

@@ -3,7 +3,7 @@
 ; =============================================================================
 ; Assembled into Section 2 (.bios_f800, CS = 0xF800).
 ;
-; Phase 5 Step 5-1 complete clean-room implementation:
+; Clean-room implementation:
 ;   1. `fdc_init_and_detect` (FAR):
 ;      Hardware reset & Specify for 1 MB FDC (0x90/92/94) and 640 KB FDC
 ;      (0xC8/CA/CC), populating `MEMB_DISK_EQUIP` (0000:055C).
@@ -909,11 +909,12 @@ fdc_setup_dma_chunk:
         out     0x5F, al
 
         ; If this single-sector chunk crosses a 64 KB boundary, enable PC-98
-        ; 1 MB DMA boundary increment mode (port 0x29 bit 2 = 1)
+        ; 1 MB DMA boundary increment mode (port 0x29 bits 3..2 = 11b -> 0x0C;
+        ; note 0x04 is 128 KB mode which only toggles bit 16 and wraps odd->even!).
         cmp     byte [bp + FDC_SPAN_BOUND], 0
         je      .no_1mb_mode
         mov     al, bl
-        or      al, 0x04                ; 1 MB auto-carry mode for channel
+        or      al, 0x0C                ; Mode 3: 1 MB linear carry for channel
         out     0x29, al
         out     0x5F, al
 .no_1mb_mode:

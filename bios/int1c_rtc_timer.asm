@@ -3,7 +3,7 @@
 ; =============================================================================
 ; Assembled into Section 2 (.bios_f800, CS = 0xF800).
 ;
-; Phase 5 Step 5-3 clean-room implementation of INT 1Ch:
+; Clean-room implementation of INT 1Ch:
 ;   AH=00h : Read Calendar Clock (uPD4990A via ports 0x20 / 0x33)
 ;            Output: ES:BX -> 6 BCD bytes [YY, (MM<<4)|WW, DD, HH, mm, SS]
 ;   AH=01h : Set Calendar Clock (uPD4990A via port 0x20)

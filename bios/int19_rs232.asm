@@ -3,7 +3,7 @@
 ; =============================================================================
 ; Assembled into Section 2 (.bios_f800, CS = 0xF800).
 ;
-; Phase 5 Step 5-4 minimal safe implementation of INT 19h (8251A on 0x30/0x32)
+; Minimal non-blocking implementation of INT 19h (8251A on 0x30/0x32)
 ; so DOS AUX device initialization and polling never hang.
 ;   AH=00h : Initialize RS-232C controller
 ;   AH=02h : Receive character (bounded poll -> returns AH=01h timeout if none)
