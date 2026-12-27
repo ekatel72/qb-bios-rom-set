@@ -121,6 +121,7 @@ def build_test_config_toml(
     memsw: tuple[int, ...] = DEFAULT_MEMSW,
     enable_sound86: bool = True,
     pit_clock_8mhz: bool = False,
+    mem_hole_15m: bool = False,
     io_wait_enabled: bool = True,
 ) -> str:
     """Build an isolated config.toml independent of `./emu/config.toml`."""
@@ -154,7 +155,7 @@ def build_test_config_toml(
             "sound86_adpcm = false",
             f'cpu = "{cpu}"',
             f"ext_mem_kb = {ext_mem_kb}",
-            "mem_hole_15m = false",
+            f"mem_hole_15m = {'true' if mem_hole_15m else 'false'}",
             "enable_mpu98ii = false",
             f"io_wait_enabled = {'true' if io_wait_enabled else 'false'}",
             f"pit_clock_8mhz = {'true' if pit_clock_8mhz else 'false'}",
@@ -179,6 +180,8 @@ def open_session(
     dipsw: tuple[int, int, int] = DEFAULT_DIPSW,
     memsw: tuple[int, ...] = DEFAULT_MEMSW,
     enable_sound86: bool = True,
+    pit_clock_8mhz: bool = False,
+    mem_hole_15m: bool = False,
     disable_audio_synth: bool = False,
     deterministic_rtc: str = DEFAULT_RTC_STR,
     use_gui: bool | None = None,
@@ -216,6 +219,8 @@ def open_session(
                 dipsw=dipsw,
                 memsw=memsw,
                 enable_sound86=enable_sound86,
+                pit_clock_8mhz=pit_clock_8mhz,
+                mem_hole_15m=mem_hole_15m,
             ),
             encoding="utf-8",
         )
