@@ -33,8 +33,10 @@
 ;     AH=42h : Set graphics display area/mode (CH)
 ;     AH=43h : Set digital 8-color palette (DS:BX -> 0xA8..0xAE)
 ;     AH=44h : Set border color (CH -> port 0x6C)
-;     AH=47h : Draw dot / line / rectangle (CH, DS:BX -> UCWTBL via Slave GDC)
-;     AH=45h-46h, 48h-4Ah: Safe graphics compatibility stubs
+;     AH=47h : Draw dot / line / rectangle / arc (CH, DS:BX -> UCWTBL via Slave GDC)
+;     AH=48h : Draw circle / arc (CH, DS:BX -> UCWTBL via Slave GDC)
+;     AH=49h : Draw graphic character (CH, DS:BX -> UCWTBL via Slave GDC)
+;     AH=45h-46h, 4Ah: Safe graphics compatibility stubs
 ;
 ; Strictly preserves all non-return caller registers (DS, ES, SI, DI, BP, BX,
 ; CX, DX, and unaltered halves of AX).
@@ -132,6 +134,10 @@ int18_handler:
         je      i18_gr_set_border
         cmp     al, 0x47
         je      i18_gr_draw_vec
+        cmp     al, 0x48
+        je      i18_gr_draw_vec
+        cmp     al, 0x49
+        je      i18_gr_draw_gchr
 
 int18_done:
         pop     ax
@@ -902,25 +908,39 @@ i18_gr_set_border:
         out     0x6C, al
         jmp     int18_done
 
-; AH=47h: Draw dot / line / rectangle via Slave uPD7220 GDC
-; Input : CH    = bit6: 0=upper/400L, 1=lower 200L (+200 lines)
-;                 bits5..4: 00=B, 01=R, 10=G, 11=multi-plane color (GBON_PTN)
-;                 bits3..0: odd(1,3,5,7)=Plane 3(E); even(2,4,6,8)+bits5..4=11 -> 4-plane
+; AH=47h/48h: Draw dot / line / rectangle / arc via Slave uPD7220 GDC
+; AH=49h    : Draw graphic character via Slave uPD7220 GDC (TEXTW + VECTW + TEXTE)
+; Input : CH    = bit6    : 0=upper/400L, 1=lower 200L (+200 lines)
+;                 bits5..4: 00=B, 01=R, 10=G, 11=multi-plane or Plane 3(E)
+;                 When bits5..4 == 11:
+;                   bit0 == 0            -> 3-plane color (B, R, G via GBON_PTN)
+;                   bit0 == 1, bit3 == 0 -> single Plane 3 (E, GBDOTU)
+;                   bit0 == 1, bit3 == 1 -> 4-plane 16-color (B, R, G, E via GBON_PTN)
 ;         DS:BX = UCWTBL:
 ;                 +00h GBON_PTN (u8)  : color plane bits (B=bit0, R=bit1, G=bit2, E=bit3)
 ;                 +02h GBDOTU   (u8)  : single-plane WDAT mode (0=Rep,1=XOR,2=Res,3=Set)
+;                 +03h GBDSP    (u8)  : drawing direction 0..7 (+ bit7=slant for AH=49h)
 ;                 +08h GBSX1    (u16) : start X
 ;                 +0Ah GBSY1    (u16) : start Y
-;                 +16h GBSX2    (u16) : end X
-;                 +18h GBSY2    (u16) : end Y
-;                 +20h GBDOT1   (u16) : 16-bit line style pattern
-;                 +28h GBDTYP   (u8)  : 0=dot, 1=line, 2=rectangle
+;                 +0Ch GBLNG1   (u16) : arc dot count DC (AH=48h) / 1st dir dots (AH=49h)
+;                 +16h GBSX2    (u16) : end X (AH=47h)
+;                 +18h GBSY2    (u16) : end Y (AH=47h)
+;                 +1Ah GBMDOT   (u16) : arc masking dots DM (AH=48h)
+;                 +1Ch GBCIR    (u16) : circle/arc radius r (AH=48h)
+;                 +1Eh GBLNG2   (u16) : 2nd dir dots (AH=49h; DC = GBLNG2 - 1)
+;                 +20h GBDOT1..8      : 16-bit line style (AH=47h/48h) / 8B glyph (AH=49h)
+;                 +28h GBDTYP   (u8)  : 0=dot, 1=line, 2=rectangle, >=3(4)=arc
 i18_gr_draw_vec:
+        mov     ax, i18_gdc_draw_vec_plane
+        jmp     short i18_gr_run_planes
+
+i18_gr_draw_gchr:
+        mov     ax, i18_gdc_draw_gchr_plane
+
+i18_gr_run_planes:
+        push    ax                      ; [bp - 2] = per-plane GDC worker routine
         mov     es, [bp + I18_DS]       ; Caller DS
         mov     si, [bp + I18_BX]       ; Caller BX -> UCWTBL
-
-        cmp     byte [es:si + 0x28], 2  ; Only GBDTYP 0 (dot), 1 (line), 2 (rect)
-        ja      .vec_exit
 
         ; Ensure GRCG is disabled so per-plane Slave GDC writes aren't redirected
         xor     al, al
@@ -929,9 +949,9 @@ i18_gr_draw_vec:
         ; Compute 14-bit word offset inside plane: ((SY1 + (CH.6 ? 200 : 0)) * 40 + (SX1 >> 4)) & 3FFFh
         mov     ax, [es:si + 0x0A]      ; GBSY1
         test    byte [bp + I18_CX + 1], 0x40
-        jz      .vec_y_ok
+        jz      .gr_y_ok
         add     ax, 200
-.vec_y_ok:
+.gr_y_ok:
         mov     dx, 40
         mul     dx                      ; AX = y * 40 (low 16 bits)
         mov     dx, [es:si + 0x08]      ; GBSX1
@@ -946,24 +966,10 @@ i18_gr_draw_vec:
         shl     bl, cl                  ; BL = (SX1 & 0x0F) << 4 (dAD byte)
 
         mov     al, [bp + I18_CX + 1]   ; Caller CH
-        mov     ah, al
-        and     ah, 0x0F                ; Low nibble (plane-3 / 16-color modifier)
-
-        ; Low nibble 1, 3, 5, 7 selects single Plane 3 (E: GDC EAD base 0x0000)
-        cmp     ah, 8
-        jae     .vec_std_planes
-        test    ah, 0x01
-        jz      .vec_std_planes
-        mov     bh, [es:si + 0x02]      ; GBDOTU
-        and     bh, 0x03
-        call    i18_gdc_draw_plane
-        jmp     short .vec_exit
-
-.vec_std_planes:
         mov     dl, al
         and     dl, 0x30
         cmp     dl, 0x30
-        je      .vec_multi_plane
+        je      .gr_multi_or_p3
 
         ; Single plane 0/1/2 (B=0x4000, R=0x8000, G=0xC000):
         ;   ((CH & 0x30) + 0x10) << 10 = (((CH & 0x30) + 0x10) << 2) << 8
@@ -975,39 +981,60 @@ i18_gr_draw_vec:
         or      di, dx
         mov     bh, [es:si + 0x02]      ; GBDOTU
         and     bh, 0x03
-        call    i18_gdc_draw_plane
-        jmp     short .vec_exit
+        call    word [bp - 2]
+        jmp     short .gr_exit
 
-.vec_multi_plane:
-        ; Multi-plane 3-plane color mode (B=0x4000, R=0x8000, G=0xC000)
+.gr_multi_or_p3:
+        ; CH bits 5..4 == 11:
+        ;   bit0 == 0            -> 3-plane color (B, R, G)
+        ;   bit0 == 1, bit3 == 0 -> single Plane 3 (E, EAD base 0x0000)
+        ;   bit0 == 1, bit3 == 1 -> 4-plane 16-color (B, R, G, E)
+        test    al, 0x01
+        jz      .gr_multi_3p
+        test    al, 0x08
+        jnz     .gr_multi_4p
+
+        ; Single Plane 3 (E: GDC EAD base 0x0000)
+        mov     bh, [es:si + 0x02]      ; GBDOTU
+        and     bh, 0x03
+        call    word [bp - 2]
+        jmp     short .gr_exit
+
+.gr_multi_3p:
         mov     cx, 3
+        jmp     short .gr_multi_start
+.gr_multi_4p:
+        mov     cx, 4
+.gr_multi_start:
+        ; Multi-plane color mode (B=0x4000, R=0x8000, G=0xC000[, E=0x0000])
         add     di, 0x4000              ; Start at Plane 0 (Blue: 0x4000)
-        mov     dl, [es:si + 0x00]      ; GBON_PTN color bits (bit0=B,1=R,2=G)
-.vec_plane_loop:
+        mov     dl, [es:si + 0x00]      ; GBON_PTN color bits (bit0=B,1=R,2=G,3=E)
+.gr_plane_loop:
         mov     bh, 2                   ; Default: WDAT Reset (clear plane)
         shr     dl, 1
-        jnc     .vec_mod_ok
+        jnc     .gr_mod_ok
         mov     bh, 3                   ; Bit set: WDAT Set (draw plane)
-.vec_mod_ok:
+.gr_mod_ok:
         push    cx
         push    dx
-        call    i18_gdc_draw_plane
+        call    word [bp - 2]
         pop     dx
         pop     cx
-        add     di, 0x4000              ; Next plane (4000 -> 8000 -> C000)
-        loop    .vec_plane_loop
+        add     di, 0x4000              ; Next plane (4000 -> 8000 -> C000 -> 0000)
+        loop    .gr_plane_loop
 
-.vec_exit:
+.gr_exit:
+        pop     ax                      ; Discard saved worker pointer
         jmp     int18_done
 
-; Helper: Issue TEXTW + WDAT(mod) + CSRW + VECTW + VECTE for one plane
+; Helper: Issue TEXTW + WDAT(mod) + CSRW + VECTW + VECTE for one plane (AH=47h/48h)
 ; Input : DI    = full 16-bit Slave GDC EAD (plane_base | offset)
 ;         BL    = dAD byte ((SX1 & 0x0F) << 4)
 ;         BH    = WDAT MOD (0=Replace, 1=XOR, 2=Reset, 3=Set)
 ;         ES:SI = UCWTBL
 ;         DS    = 0x0000
 ; Clobbers: AX, CX, DX
-i18_gdc_draw_plane:
+i18_gdc_draw_vec_plane:
         call    i18_gdc_s_wait_draw
 
         ; Reload 16-bit line style pattern (TEXTW 0x78) for each plane.
@@ -1045,12 +1072,17 @@ i18_gdc_draw_plane:
         mov     al, bl                  ; dAD << 4
         out     0xA0, al
 
-        ; Dispatch on GBDTYP (0=dot, 1=line, 2=rectangle)
+        ; Drain FIFO before VECTW + VECTE (keeps bursts within 16-byte uPD7220 FIFO)
+        call    i18_gdc_s_wait
+
+        ; Dispatch on GBDTYP (0=dot, 1=line, 2=rectangle, >=3(4)=arc)
         mov     al, [es:si + 0x28]
         cmp     al, 0x01
         je      .draw_line
         cmp     al, 0x02
         je      .draw_rect
+        cmp     al, 0x03
+        jae     .draw_arc
 
         ; --- GBDTYP == 0: Dot (1-pixel vector via VECTW line DC=0) ---
         mov     al, 0x4C                ; VECTW
@@ -1062,6 +1094,50 @@ i18_gdc_draw_plane:
 .dot_zero:
         out     0xA0, al
         loop    .dot_zero
+        jmp     .exec_vecte
+
+.draw_arc:
+        ; --- GBDTYP >= 3 (canonically 4): Circle / Arc ---
+        ; VECTW: P0 = 0x20 | (GBDSP & 0x07), DC = GBLNG1,
+        ;        D = GBCIR - 1, D2 = 2 * (GBCIR - 1), D1 = -1, DM = GBMDOT
+        mov     al, 0x4C                ; VECTW
+        out     0xA2, al
+        mov     al, [es:si + 0x03]      ; GBDSP (octant direction 0..7)
+        and     al, 0x07
+        or      al, 0x20                ; Arc figure type | dir
+        out     0xA0, al                ; P0
+
+        mov     ax, [es:si + 0x0C]      ; GBLNG1 (DC)
+        and     ax, 0x3FFF
+        out     0xA0, al
+        mov     al, ah
+        out     0xA0, al
+
+        mov     ax, [es:si + 0x1C]      ; GBCIR (radius)
+        dec     ax                      ; r - 1
+        mov     dx, ax
+        and     ax, 0x3FFF              ; D = (r - 1) & 0x3FFF
+        out     0xA0, al
+        mov     al, ah
+        out     0xA0, al
+
+        shl     dx, 1                   ; D2 = (2 * (r - 1)) & 0x3FFF
+        and     dx, 0x3FFF
+        mov     al, dl
+        out     0xA0, al
+        mov     al, dh
+        out     0xA0, al
+
+        mov     al, 0xFF                ; D1 = -1 (0x3FFF)
+        out     0xA0, al
+        mov     al, 0x3F
+        out     0xA0, al
+
+        mov     ax, [es:si + 0x1A]      ; GBMDOT (DM)
+        and     ax, 0x3FFF
+        out     0xA0, al
+        mov     al, ah
+        out     0xA0, al
         jmp     .exec_vecte
 
 .draw_rect:
@@ -1175,6 +1251,105 @@ i18_gdc_draw_plane:
 
 .exec_vecte:
         mov     al, 0x6C                ; VECTE (execute vector draw)
+        out     0xA2, al
+        call    i18_gdc_s_wait_draw
+        ret
+
+; Helper: Issue TEXTW (8B) + WDAT(mod) + CSRW + VECTW(char) + TEXTE for one plane (AH=49h)
+; Input : DI    = full 16-bit Slave GDC EAD (plane_base | offset)
+;         BL    = dAD byte ((SX1 & 0x0F) << 4)
+;         BH    = WDAT MOD (0=Replace, 1=XOR, 2=Reset, 3=Set)
+;         ES:SI = UCWTBL
+;         DS    = 0x0000
+; Clobbers: AX, CX, DX
+i18_gdc_draw_gchr_plane:
+        call    i18_gdc_s_wait_draw
+
+        ; Load 8-byte graphic character pattern (GBDOT1..GBDOT8 at +20h..+27h) into
+        ; Slave GDC PRAM via TEXTW (0x78). Each byte in UCWTBL is MSB-first while
+        ; uPD7220 GCHRD shifts out LSB-first, so bit-reverse each byte individually.
+        mov     al, 0x78                ; TEXTW starting at PRAM[8]
+        out     0xA2, al
+        push    si
+        add     si, 0x20                ; ES:SI -> GBDOT1..GBDOT8
+        mov     dh, 8
+.gchr_pat_byte:
+        mov     al, [es:si]
+        inc     si
+        xor     dl, dl
+        mov     cx, 8
+.gchr_rev_bit:
+        shl     al, 1
+        rcr     dl, 1
+        loop    .gchr_rev_bit
+        mov     al, dl
+        out     0xA0, al
+        dec     dh
+        jnz     .gchr_pat_byte
+        pop     si
+
+        ; Set WDAT drawing mode (0x20 | mod) & record in PRXDUPD low 2 bits
+        mov     al, bh
+        and     al, 0x03
+        and     byte [WA_PRXDUPD], 0xFC
+        or      [WA_PRXDUPD], al
+        or      al, 0x20
+        out     0xA2, al
+
+        ; Set Slave GDC start cursor (CSRW 0x49)
+        mov     al, 0x49
+        out     0xA2, al
+        mov     ax, di
+        out     0xA0, al                ; EAD low
+        mov     al, ah
+        out     0xA0, al                ; EAD high
+        mov     al, bl                  ; dAD << 4
+        out     0xA0, al
+
+        ; Drain FIFO before VECTW + TEXTE (keeps bursts within 16-byte uPD7220 FIFO)
+        call    i18_gdc_s_wait
+
+        ; Send VECTW (0x4C) for Graphics Character:
+        ;   P0 = 0x10 | (GBDSP & 0x87)  (bit 7 = slant, bits 2..0 = dir 0..7)
+        ;   DC = (GBLNG2 - 1) & 0x3FFF  (2nd direction dot count - 1)
+        ;   D  = (GBLNG1 ? GBLNG1 : 8) & 0x3FFF  (1st direction dot count)
+        ;   D2 = D
+        ;   D1 = 0x3FFF (-1)
+        mov     al, 0x4C
+        out     0xA2, al
+        mov     al, [es:si + 0x03]      ; GBDSP
+        and     al, 0x87                ; Keep SL (bit 7) and DIR (bits 2..0)
+        or      al, 0x10                ; Graphics Character figure type
+        out     0xA0, al                ; P0
+
+        mov     ax, [es:si + 0x1E]      ; GBLNG2
+        dec     ax                      ; DC = GBLNG2 - 1
+        and     ax, 0x3FFF
+        out     0xA0, al
+        mov     al, ah
+        out     0xA0, al
+
+        mov     ax, [es:si + 0x0C]      ; GBLNG1
+        and     ax, 0x3FFF
+        jnz     .gchr_d_ok
+        mov     ax, 8                   ; GBLNG1 == 0 defaults to 8 dots (GDC FIGS default)
+.gchr_d_ok:
+        out     0xA0, al                ; D low
+        mov     dl, al
+        mov     al, ah
+        out     0xA0, al                ; D high
+        mov     al, dl
+        out     0xA0, al                ; D2 low
+        mov     al, ah
+        out     0xA0, al                ; D2 high
+
+        mov     al, 0xFF                ; D1 = -1 (0x3FFF)
+        out     0xA0, al
+        mov     al, 0x3F
+        out     0xA0, al
+
+        ; Execute Graphics Character Draw (TEXTE / GCHRD = 0x68)
+        mov     al, 0x68
         out     0xA2, al
         call    i18_gdc_s_wait_draw
         ret

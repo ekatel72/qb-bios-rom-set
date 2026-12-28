@@ -22,7 +22,8 @@ Runs exclusively on the 100% clean-room 4-ROM QB-BIOS set
        - CG-ROM read (`AH=14h` ANK & JIS Kanji) and CG-RAM gaiji round-trip
          (`AH=1Ah` + `AH=14h`)
        - Graphics display ON/OFF (`40h/41h`), mode/bank/CSRFORM/SCROLL (`42h`),
-         digital palette (`43h`), and text scroll areas (`0Eh/0Fh`)
+         digital palette (`43h`), dot/line/rect/arc (`47h/48h`), graphic
+         character (`49h`), and text scroll areas (`0Eh/0Fh`)
   4) Calendar RTC & Interval Timer (`INT 08h` & `INT 1Ch`):
        - `AH=00h` read (`1995-01-01T12:34:56` -> `95 10 01 12 34 56`)
        - `AH=01h` write + readback round-trip
@@ -589,7 +590,161 @@ def test_int18_crt_cg_graphics(
         for step in range(8):
             assert p2[(50 + step) * 80 + 6] == (0x80 >> step), f"Diagonal step {step} mismatch"
 
-    print("[PASS] 3. INT 18h CRT/20L-mode/cursor/scroll/TVRAM/MSW-protect, CG-ROM/gaiji & Graphics (AH=40h-47h)")
+    # Verify AH=48h (circle/arc), AH=49h (graphic character), and CH plane routing (incl. 4-plane 16-color)
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_2HD_IMG,
+        cpu="v30",
+    ) as emu:
+        def _ucw_ext(
+            *,
+            on_ptn=7,
+            dotu=3,
+            dsp=0,
+            sx1=0,
+            sy1=0,
+            lng1=8,
+            mdot=0,
+            cir=10,
+            lng2=8,
+            dot1=0xFFFF,
+            pat8: bytes | None = None,
+            dtyp=4,
+        ) -> bytes:
+            buf = bytearray(48)
+            buf[0x00] = on_ptn
+            buf[0x02] = dotu
+            buf[0x03] = dsp
+            struct.pack_into("<HH", buf, 0x08, sx1, sy1)
+            struct.pack_into("<H", buf, 0x0C, lng1)
+            struct.pack_into("<H", buf, 0x1A, mdot)
+            struct.pack_into("<H", buf, 0x1C, cir)
+            struct.pack_into("<H", buf, 0x1E, lng2)
+            if pat8 is not None:
+                buf[0x20:0x28] = pat8
+            else:
+                struct.pack_into("<H", buf, 0x20, dot1)
+            buf[0x28] = dtyp
+            return bytes(buf)
+
+        def _px(plane: bytes, x: int, y: int) -> int:
+            return 1 if (plane[y * 80 + (x >> 3)] & (0x80 >> (x & 7))) else 0
+
+        def _box_pts(plane: bytes, x0: int, y0: int, x1: int, y1: int) -> list[tuple[int, int]]:
+            return [
+                (x, y)
+                for y in range(y0, y1 + 1)
+                for x in range(x0, x1 + 1)
+                if _px(plane, x, y)
+            ]
+
+        pat_F = bytes([0xFF, 0x80, 0x80, 0xF0, 0x80, 0x80, 0x80, 0x00])
+        stub_48_49 = bytes([
+            # Enable 16-color mode & pre-fill Plane 1 (0xB000) with 0xFF
+            0xB0, 0x01, 0xE6, 0x6A,
+            0xB0, 0x00, 0xE6, 0xA6,
+            0xB8, 0x00, 0xB0, 0x8E, 0xC0,
+            0x31, 0xFF, 0xB9, 0x00, 0x40, 0xB8, 0xFF, 0xFF, 0xF3, 0xAB,
+            # (1) AH=48h 3-plane cyan (color=5) arc: dir=0, r=10, lng1=7 at (100,100)
+            0xBB, 0x00, 0x02, 0xB5, 0xB0, 0xB4, 0x48, 0xCD, 0x18,
+            # (2) AH=48h masked arc: dir=1, r=10, lng1=7, mdot=3, lower 200L (CH=0x70 -> y+200)
+            0xBB, 0x40, 0x02, 0xB5, 0x70, 0xB4, 0x48, 0xCD, 0x18,
+            # (3) AH=48h 4-plane 16-color arc (CH=0xB9, GBON_PTN=0x09 -> B+E) at (200,100)
+            0xBB, 0x80, 0x02, 0xB5, 0xB9, 0xB4, 0x48, 0xCD, 0x18,
+            # (4) AH=48h single Plane 0 with odd low nibble (CH=0x81 must draw B, NOT E!)
+            0xBB, 0xC0, 0x02, 0xB5, 0x81, 0xB4, 0x48, 0xCD, 0x18,
+            # (5) AH=48h single Plane 3 (CH=0xB1 -> E) at (300,100)
+            0xBB, 0x00, 0x03, 0xB5, 0xB1, 0xB4, 0x48, 0xCD, 0x18,
+            # (6) AH=49h upright 'F' (dir=2) 8x8 cyan (color=5) at (32,32) -> bbox (32,25)-(39,31)
+            0xBB, 0x40, 0x03, 0xB5, 0xB0, 0xB4, 0x49, 0xCD, 0x18,
+            # (7) AH=49h slanted 'F' (dsp=0x80) at (32,120), color=1 (B only)
+            0xBB, 0x80, 0x03, 0xB5, 0xB0, 0xB4, 0x49, 0xCD, 0x18,
+            # (8) AH=49h non-square (lng1=3, lng2=5) solid 4-plane (CH=0xB9, ptn=0x0A -> R+E) at (400,40)
+            0xBB, 0xC0, 0x03, 0xB5, 0xB9, 0xB4, 0x49, 0xCD, 0x18,
+            # (9) AH=49h GBLNG1=0 default-to-8 on lower 200L (CH=0x70) at (480,40 -> y=240)
+            0xBB, 0x00, 0x04, 0xB5, 0x70, 0xB4, 0x49, 0xCD, 0x18,
+            0xF4,
+        ])
+        _run_stub_after_ipl(
+            emu,
+            stub_48_49,
+            mem_init={
+                0x10200: _ucw_ext(on_ptn=5, dsp=0, sx1=100, sy1=100, lng1=7, cir=10, dtyp=4),
+                0x10240: _ucw_ext(on_ptn=7, dsp=1, sx1=100, sy1=50, lng1=7, mdot=3, cir=10, dtyp=4),
+                0x10280: _ucw_ext(on_ptn=9, dsp=0, sx1=200, sy1=100, lng1=7, cir=10, dot1=0xF0F0, dtyp=4),
+                0x102C0: _ucw_ext(dotu=3, dsp=0, sx1=250, sy1=100, lng1=4, cir=10, dtyp=4),
+                0x10300: _ucw_ext(dotu=3, dsp=0, sx1=300, sy1=100, lng1=4, cir=10, dtyp=4),
+                0x10340: _ucw_ext(on_ptn=5, dsp=2, sx1=32, sy1=32, lng1=8, lng2=8, pat8=pat_F),
+                0x10380: _ucw_ext(on_ptn=1, dsp=0x80, sx1=32, sy1=120, lng1=8, lng2=8, pat8=pat_F),
+                0x103C0: _ucw_ext(on_ptn=0x0A, dsp=0, sx1=400, sy1=40, lng1=3, lng2=5, pat8=b"\xff" * 8),
+                0x10400: _ucw_ext(on_ptn=7, dsp=0, sx1=480, sy1=40, lng1=0, lng2=8, pat8=b"\xff" * 8),
+            },
+        )
+        p0 = emu.mem.read_gram_plane(0, 0)
+        p1 = emu.mem.read_gram_plane(0, 1)
+        p2 = emu.mem.read_gram_plane(0, 2)
+        p3 = emu.mem.read_gram_plane(0, 3)
+
+        # (1) AH=48h dir=0 r=10 lng1=7 arc pixels
+        exp_arc0 = [
+            (100, 100), (100, 101), (100, 102), (100, 103),
+            (101, 104), (101, 105), (102, 106), (103, 107),
+        ]
+        assert _box_pts(p0, 95, 95, 115, 115) == exp_arc0, "AH=48h arc Plane 0 mismatch"
+        assert _box_pts(p2, 95, 95, 115, 115) == exp_arc0, "AH=48h arc Plane 2 mismatch"
+        for x, y in exp_arc0:
+            assert _px(p1, x, y) == 0, f"AH=48h must clear off-plane at ({x},{y})"
+
+        # (2) AH=48h masked arc on lower 200L (y+200 -> 250..253)
+        exp_masked = [(103, 250), (104, 251), (105, 251), (106, 252), (107, 253)]
+        assert _box_pts(p0, 95, 245, 115, 265) == exp_masked, "AH=48h masked lower-200L arc mismatch"
+
+        # (3) AH=48h 4-plane dashed (0xF0F0 -> steps 0..3 ON, 4..7 OFF) on B+E
+        exp_dash = [(200, 100), (200, 101), (200, 102), (200, 103)]
+        assert _box_pts(p0, 195, 95, 215, 115) == exp_dash, "AH=48h 4-plane dashed Plane 0 mismatch"
+        assert _box_pts(p3, 195, 95, 215, 115) == exp_dash, "AH=48h 4-plane dashed Plane 3 mismatch"
+        assert _box_pts(p2, 195, 95, 215, 115) == [], "AH=48h 4-plane dashed Plane 2 must be empty"
+        for x, y in exp_dash:
+            assert _px(p1, x, y) == 0, "AH=48h 4-plane must clear off-plane Red"
+
+        # (4) CH=0x81 must select Plane 0 (B), NOT Plane 3 (E)
+        assert len(_box_pts(p0, 245, 95, 265, 115)) == 5, "CH=0x81 must draw Plane 0 (B)"
+        assert _box_pts(p3, 245, 95, 265, 115) == [], "CH=0x81 must NOT draw Plane 3 (E)"
+
+        # (5) CH=0xB1 selects single Plane 3 (E)
+        assert len(_box_pts(p3, 295, 95, 315, 115)) == 5, "CH=0xB1 must draw Plane 3 (E)"
+        assert _box_pts(p0, 295, 95, 315, 115) == [], "CH=0xB1 must NOT draw Plane 0 (B)"
+
+        # (6) AH=49h upright 'F' at (32,25)-(39,31): byte 4 of rows 25..31 matches pat_F[0..6]
+        for row_idx in range(7):
+            got_p0 = p0[(25 + row_idx) * 80 + 4]
+            got_p1 = p1[(25 + row_idx) * 80 + 4]
+            got_p2 = p2[(25 + row_idx) * 80 + 4]
+            assert got_p0 == pat_F[row_idx], f"AH=49h upright 'F' P0 row {row_idx}: {got_p0:02X}"
+            assert got_p2 == pat_F[row_idx], f"AH=49h upright 'F' P2 row {row_idx}: {got_p2:02X}"
+            assert got_p1 == (0xFF ^ pat_F[row_idx]), (
+                f"AH=49h off-plane P1 must clear only glyph bits on row {row_idx}: {got_p1:02X}"
+            )
+
+        # (7) AH=49h slanted 'F' (dsp=0x80) at (32,120) spans 14 rows (y=121..134) with 17 pixels
+        slanted_pts = _box_pts(p0, 32, 120, 47, 139)
+        assert len(slanted_pts) == 17 and min(y for _, y in slanted_pts) == 121 and max(y for _, y in slanted_pts) == 134, (
+            f"AH=49h slanted glyph mismatch: {slanted_pts}"
+        )
+
+        # (8) AH=49h 4-plane non-square solid (lng1=3, lng2=5 -> 5x3 = 15 pts on R+E, cleared on B+G)
+        assert len(_box_pts(p3, 400, 40, 407, 47)) == 15, "AH=49h 4-plane 5x3 Plane 3 mismatch"
+        assert _box_pts(p0, 400, 40, 407, 47) == [], "AH=49h 4-plane Plane 0 must be empty"
+        assert _box_pts(p2, 400, 40, 407, 47) == [], "AH=49h 4-plane Plane 2 must be empty"
+        assert len(_box_pts(p1, 400, 40, 404, 42)) == 15, "AH=49h 4-plane Plane 1 must stay set"
+
+        # (9) AH=49h GBLNG1=0 defaults to 8 dots on lower 200L (y=240..247, x=480..487 = 64 pts)
+        assert len(_box_pts(p0, 480, 240, 487, 247)) == 64, "AH=49h GBLNG1=0 default-8x8 mismatch"
+
+    print("[PASS] 3. INT 18h CRT/20L-mode/cursor/scroll/TVRAM/MSW-protect, CG-ROM/gaiji & Graphics (AH=40h-49h)")
 
 
 def test_int1c_rtc_and_timer(
