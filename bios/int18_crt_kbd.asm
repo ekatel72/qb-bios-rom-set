@@ -33,7 +33,8 @@
 ;     AH=42h : Set graphics display area/mode (CH)
 ;     AH=43h : Set digital 8-color palette (DS:BX -> 0xA8..0xAE)
 ;     AH=44h : Set border color (CH -> port 0x6C)
-;     AH=45h-4Ah: Safe graphics compatibility stubs
+;     AH=47h : Draw dot / line / rectangle (CH, DS:BX -> UCWTBL via Slave GDC)
+;     AH=45h-46h, 48h-4Ah: Safe graphics compatibility stubs
 ;
 ; Strictly preserves all non-return caller registers (DS, ES, SI, DI, BP, BX,
 ; CX, DX, and unaltered halves of AX).
@@ -129,6 +130,8 @@ int18_handler:
         je      i18_gr_set_pal
         cmp     al, 0x44
         je      i18_gr_set_border
+        cmp     al, 0x47
+        je      i18_gr_draw_vec
 
 int18_done:
         pop     ax
@@ -301,11 +304,11 @@ i18_crt_set_mode:
 .ff1_kac:
         out     0x68, al
 
-        ; Update CRTC parameters (PL/BL/CL) for 20 vs 25 lines:
-        ;   24 kHz 25L: PL=0,  BL=15, CL=16, LR=15
-        ;   24 kHz 20L: PL=30, BL=17, CL=16, LR=15 (2-dot top/bottom margin)
-        ;   15 kHz 25L: PL=0,  BL=7,  CL=8,  LR=7
-        ;   15 kHz 20L: PL=31, BL=8,  CL=8,  LR=7
+        ; Update CRTC parameters (PL/BL/CL/SSL) & raster height for 20 vs 25 lines:
+        ;   24 kHz 25L: PL=0,  BL=15, CL=16, LR=15 (16 scanlines/row)
+        ;   24 kHz 20L: PL=30, BL=17, CL=16, LR=19 (20 scanlines/row, 2-dot margin)
+        ;   15 kHz 25L: PL=0,  BL=7,  CL=8,  LR=7  ( 8 scanlines/row)
+        ;   15 kHz 20L: PL=31, BL=8,  CL=8,  LR=9  (10 scanlines/row, 1-dot margin)
         test    byte [WA_PRXCRT], 0x40  ; 24 kHz?
         jnz     .crtc_24k
         mov     dl, 0                   ; PL = 0
@@ -316,6 +319,7 @@ i18_crt_set_mode:
         jz      .prog_crtc
         mov     dl, 31                  ; PL = 31 (-1 mod 32)
         mov     dh, 8                   ; BL = 8
+        mov     ch, 9                   ; LR = 9 (10 scanlines/row)
         jmp     short .prog_crtc
 .crtc_24k:
         mov     dl, 0                   ; PL = 0
@@ -326,6 +330,7 @@ i18_crt_set_mode:
         jz      .prog_crtc
         mov     dl, 30                  ; PL = 30 (-2 mod 32)
         mov     dh, 17                  ; BL = 17
+        mov     ch, 19                  ; LR = 19 (20 scanlines/row)
 .prog_crtc:
         mov     al, dl
         out     0x70, al                ; PL
@@ -333,6 +338,9 @@ i18_crt_set_mode:
         out     0x72, al                ; BL
         mov     al, cl
         out     0x74, al                ; CL
+        xor     al, al
+        out     0x76, al                ; SSL = 0
+        mov     [0x053B], ch            ; Update MEMB_CRT_RASTER
         mov     [WA_CSR_LR], ch         ; Save lines-per-row for CSRFORM
 
         ; Master GDC PITCH = 80 words (standard 80-col memory stride)
@@ -894,6 +902,287 @@ i18_gr_set_border:
         out     0x6C, al
         jmp     int18_done
 
+; AH=47h: Draw dot / line / rectangle via Slave uPD7220 GDC
+; Input : CH    = bit6: 0=upper/400L, 1=lower 200L (+200 lines)
+;                 bits5..4: 00=B, 01=R, 10=G, 11=multi-plane color (GBON_PTN)
+;                 bits3..0: odd(1,3,5,7)=Plane 3(E); even(2,4,6,8)+bits5..4=11 -> 4-plane
+;         DS:BX = UCWTBL:
+;                 +00h GBON_PTN (u8)  : color plane bits (B=bit0, R=bit1, G=bit2, E=bit3)
+;                 +02h GBDOTU   (u8)  : single-plane WDAT mode (0=Rep,1=XOR,2=Res,3=Set)
+;                 +08h GBSX1    (u16) : start X
+;                 +0Ah GBSY1    (u16) : start Y
+;                 +16h GBSX2    (u16) : end X
+;                 +18h GBSY2    (u16) : end Y
+;                 +20h GBDOT1   (u16) : 16-bit line style pattern
+;                 +28h GBDTYP   (u8)  : 0=dot, 1=line, 2=rectangle
+i18_gr_draw_vec:
+        mov     es, [bp + I18_DS]       ; Caller DS
+        mov     si, [bp + I18_BX]       ; Caller BX -> UCWTBL
+
+        cmp     byte [es:si + 0x28], 2  ; Only GBDTYP 0 (dot), 1 (line), 2 (rect)
+        ja      .vec_exit
+
+        ; Ensure GRCG is disabled so per-plane Slave GDC writes aren't redirected
+        xor     al, al
+        out     0x7C, al
+
+        ; Compute 14-bit word offset inside plane: ((SY1 + (CH.6 ? 200 : 0)) * 40 + (SX1 >> 4)) & 3FFFh
+        mov     ax, [es:si + 0x0A]      ; GBSY1
+        test    byte [bp + I18_CX + 1], 0x40
+        jz      .vec_y_ok
+        add     ax, 200
+.vec_y_ok:
+        mov     dx, 40
+        mul     dx                      ; AX = y * 40 (low 16 bits)
+        mov     dx, [es:si + 0x08]      ; GBSX1
+        mov     bl, dl
+        mov     cl, 4
+        shr     dx, cl                  ; SX1 >> 4
+        add     ax, dx
+        and     ax, 0x3FFF
+        mov     di, ax                  ; DI = 14-bit in-plane EAD
+
+        and     bl, 0x0F
+        shl     bl, cl                  ; BL = (SX1 & 0x0F) << 4 (dAD byte)
+
+        mov     al, [bp + I18_CX + 1]   ; Caller CH
+        mov     ah, al
+        and     ah, 0x0F                ; Low nibble (plane-3 / 16-color modifier)
+
+        ; Low nibble 1, 3, 5, 7 selects single Plane 3 (E: GDC EAD base 0x0000)
+        cmp     ah, 8
+        jae     .vec_std_planes
+        test    ah, 0x01
+        jz      .vec_std_planes
+        mov     bh, [es:si + 0x02]      ; GBDOTU
+        and     bh, 0x03
+        call    i18_gdc_draw_plane
+        jmp     short .vec_exit
+
+.vec_std_planes:
+        mov     dl, al
+        and     dl, 0x30
+        cmp     dl, 0x30
+        je      .vec_multi_plane
+
+        ; Single plane 0/1/2 (B=0x4000, R=0x8000, G=0xC000):
+        ;   ((CH & 0x30) + 0x10) << 10 = (((CH & 0x30) + 0x10) << 2) << 8
+        add     dl, 0x10
+        shl     dl, 1
+        shl     dl, 1                   ; 0x40 (B), 0x80 (R), or 0xC0 (G)
+        xor     dh, dh
+        xchg    dl, dh                  ; DX = 0x4000, 0x8000, or 0xC000
+        or      di, dx
+        mov     bh, [es:si + 0x02]      ; GBDOTU
+        and     bh, 0x03
+        call    i18_gdc_draw_plane
+        jmp     short .vec_exit
+
+.vec_multi_plane:
+        ; Multi-plane 3-plane color mode (B=0x4000, R=0x8000, G=0xC000)
+        mov     cx, 3
+        add     di, 0x4000              ; Start at Plane 0 (Blue: 0x4000)
+        mov     dl, [es:si + 0x00]      ; GBON_PTN color bits (bit0=B,1=R,2=G)
+.vec_plane_loop:
+        mov     bh, 2                   ; Default: WDAT Reset (clear plane)
+        shr     dl, 1
+        jnc     .vec_mod_ok
+        mov     bh, 3                   ; Bit set: WDAT Set (draw plane)
+.vec_mod_ok:
+        push    cx
+        push    dx
+        call    i18_gdc_draw_plane
+        pop     dx
+        pop     cx
+        add     di, 0x4000              ; Next plane (4000 -> 8000 -> C000)
+        loop    .vec_plane_loop
+
+.vec_exit:
+        jmp     int18_done
+
+; Helper: Issue TEXTW + WDAT(mod) + CSRW + VECTW + VECTE for one plane
+; Input : DI    = full 16-bit Slave GDC EAD (plane_base | offset)
+;         BL    = dAD byte ((SX1 & 0x0F) << 4)
+;         BH    = WDAT MOD (0=Replace, 1=XOR, 2=Reset, 3=Set)
+;         ES:SI = UCWTBL
+;         DS    = 0x0000
+; Clobbers: AX, CX, DX
+i18_gdc_draw_plane:
+        call    i18_gdc_s_wait_draw
+
+        ; Reload 16-bit line style pattern (TEXTW 0x78) for each plane.
+        ; UCWTBL GBDOT1 is MSB-first (bit 15 -> bit 0), while uPD7220 TEXTW shifts
+        ; out LSB-first (P0 bit 0..7, P1 bit 0..7), so bit-reverse the 16-bit word.
+        mov     ax, [es:si + 0x20]      ; GBDOT1
+        xor     dx, dx
+        mov     cx, 16
+.rev_pat:
+        shl     ax, 1
+        rcr     dx, 1
+        loop    .rev_pat
+        mov     al, 0x78
+        out     0xA2, al
+        mov     al, dl                  ; TEXTW P0
+        out     0xA0, al
+        mov     al, dh                  ; TEXTW P1
+        out     0xA0, al
+
+        ; Set WDAT drawing mode (0x20 | mod) & record in PRXDUPD low 2 bits
+        mov     al, bh
+        and     al, 0x03
+        and     byte [WA_PRXDUPD], 0xFC
+        or      [WA_PRXDUPD], al
+        or      al, 0x20
+        out     0xA2, al
+
+        ; Set Slave GDC start cursor (CSRW 0x49)
+        mov     al, 0x49
+        out     0xA2, al
+        mov     ax, di
+        out     0xA0, al                ; EAD low
+        mov     al, ah
+        out     0xA0, al                ; EAD high
+        mov     al, bl                  ; dAD << 4
+        out     0xA0, al
+
+        ; Dispatch on GBDTYP (0=dot, 1=line, 2=rectangle)
+        mov     al, [es:si + 0x28]
+        cmp     al, 0x01
+        je      .draw_line
+        cmp     al, 0x02
+        je      .draw_rect
+
+        ; --- GBDTYP == 0: Dot (1-pixel vector via VECTW line DC=0) ---
+        mov     al, 0x4C                ; VECTW
+        out     0xA2, al
+        mov     al, 0x08                ; Line, dir=0
+        out     0xA0, al
+        xor     al, al
+        mov     cx, 8                   ; DC=0, D=0, D2=0, D1=0
+.dot_zero:
+        out     0xA0, al
+        loop    .dot_zero
+        jmp     .exec_vecte
+
+.draw_rect:
+        ; --- GBDTYP == 2: Rectangle ---
+        ; DX = |SY2 - SY1| (height), CX = |SX2 - SX1| (width)
+        mov     dx, [es:si + 0x18]
+        sub     dx, [es:si + 0x0A]
+        jns     .rect_dy_ok
+        neg     dx
+.rect_dy_ok:
+        and     dx, 0x3FFF
+        mov     cx, [es:si + 0x16]
+        sub     cx, [es:si + 0x08]
+        jns     .rect_dx_ok
+        neg     cx
+.rect_dx_ok:
+        and     cx, 0x3FFF
+
+        mov     al, 0x4C                ; VECTW
+        out     0xA2, al
+        mov     al, 0x40                ; Rectangle, dir=0
+        out     0xA0, al
+        mov     al, 0x03                ; DC = 3 (4 sides)
+        out     0xA0, al
+        xor     al, al
+        out     0xA0, al
+        mov     al, dl                  ; D = height
+        out     0xA0, al
+        mov     al, dh
+        out     0xA0, al
+        mov     al, cl                  ; D2 = width
+        out     0xA0, al
+        mov     al, ch
+        out     0xA0, al
+        mov     al, 0xFF                ; D1 = -1 (0x3FFF)
+        out     0xA0, al
+        mov     al, 0x3F
+        out     0xA0, al
+        mov     al, dl                  ; DM = height
+        out     0xA0, al
+        mov     al, dh
+        out     0xA0, al
+        jmp     .exec_vecte
+
+.draw_line:
+        ; --- GBDTYP == 1: Line (8-octant uPD7220 Bresenham) ---
+        mov     cx, [es:si + 0x16]
+        sub     cx, [es:si + 0x08]      ; CX = dx = SX2 - SX1
+        mov     dx, [es:si + 0x18]
+        sub     dx, [es:si + 0x0A]      ; DX = dy = SY2 - SY1
+
+        xor     ah, ah                  ; Octant table index bits: (dx<0)<<2 | (dy<0)<<1 | (adx>ady)
+        or      cx, cx
+        jns     .line_dx_ok
+        neg     cx
+        or      ah, 0x02
+.line_dx_ok:
+        or      dx, dx
+        jns     .line_dy_ok
+        neg     dx
+        or      ah, 0x01
+.line_dy_ok:
+        shl     ah, 1
+        cmp     cx, dx
+        jbe     .line_ady_major
+        xchg    cx, dx                  ; DX = major (adx), CX = minor (ady)
+        or      ah, 0x01
+.line_ady_major:
+        ; Look up uPD7220 octant dir (0..7)
+        push    bx
+        xor     bh, bh
+        mov     bl, ah
+        mov     al, [cs:i18_octant_tbl + bx]
+        pop     bx
+        or      al, 0x08                ; Line figure type | dir
+
+        ; Send VECTW: P0=(0x08|dir), DC=major, D=2*minor-major, D2=2*(minor-major), D1=2*minor
+        push    ax
+        mov     al, 0x4C
+        out     0xA2, al
+        pop     ax
+        out     0xA0, al                ; P0
+
+        and     dx, 0x3FFF              ; DX = major (DC)
+        mov     al, dl
+        out     0xA0, al                ; DC low
+        mov     al, dh
+        out     0xA0, al                ; DC high
+
+        shl     cx, 1                   ; CX = 2 * minor (D1)
+        mov     ax, cx
+        sub     ax, dx                  ; AX = 2 * minor - major (D)
+        push    ax
+        and     ax, 0x3FFF
+        out     0xA0, al                ; D low
+        mov     al, ah
+        out     0xA0, al                ; D high
+        pop     ax
+
+        sub     ax, dx                  ; AX = 2 * (minor - major) (D2)
+        and     ax, 0x3FFF
+        out     0xA0, al                ; D2 low
+        mov     al, ah
+        out     0xA0, al                ; D2 high
+
+        mov     ax, cx
+        and     ax, 0x3FFF              ; AX = 2 * minor (D1)
+        out     0xA0, al                ; D1 low
+        mov     al, ah
+        out     0xA0, al                ; D1 high
+
+.exec_vecte:
+        mov     al, 0x6C                ; VECTE (execute vector draw)
+        out     0xA2, al
+        call    i18_gdc_s_wait_draw
+        ret
+
+; uPD7220 octant direction table indexed by (dx<0)<<2 | (dy<0)<<1 | (adx>ady)
+i18_octant_tbl:
+        db      0, 1, 3, 2, 7, 6, 4, 5
+
 ; =============================================================================
 ; GDC FIFO Wait Helpers (Bounded to prevent deadlock)
 ; =============================================================================
@@ -919,6 +1208,21 @@ i18_gdc_s_wait:
         in      al, 0xA0
         test    al, 0x04                ; FIFO empty
         jnz     .done
+        loop    .loop
+.done:
+        pop     cx
+        pop     ax
+        ret
+
+i18_gdc_s_wait_draw:
+        push    ax
+        push    cx
+        mov     cx, 4096
+.loop:
+        in      al, 0xA0
+        and     al, 0x0C                ; bit 3 = drawing busy, bit 2 = FIFO empty
+        cmp     al, 0x04                ; FIFO empty & drawing idle
+        je      .done
         loop    .loop
 .done:
         pop     cx

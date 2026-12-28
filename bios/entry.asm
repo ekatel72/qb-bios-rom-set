@@ -237,6 +237,7 @@ bios_init_work_area:
         jnz     .csr_lr_ok
         mov     al, 7
 .csr_lr_ok:
+        mov     [0x053B], al            ; MEMB_CRT_RASTER (character cell height - 1)
         mov     [WA_CSR_LR], al
 
         ; Standard ROM table far pointers in BIOS work area

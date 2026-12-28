@@ -476,7 +476,120 @@ def test_int18_crt_cg_graphics(
             f"AH=42h 200L lower Slave GDC scroll mismatch: {[int(x) for x in snap2.gdc.slave.scroll[:4]]}"
         )
 
-    print("[PASS] 3. INT 18h CRT/cursor/scroll/TVRAM/MSW-protect, CG-ROM/gaiji (AH=14h/1Ah) & Graphics")
+    # Verify AH=0Ah 20-line mode updates CRTC PL/BL/CL/SSL, MEMB_CRT_RASTER (053Bh),
+    # and Master GDC CSRFORM LR (19 for 24 kHz 20L, 9 for 15 kHz 20L).
+    for dipsw, exp_lr_25, exp_lr_20, exp_pl_20, exp_bl_20 in (
+        ((62, 227, 123), 15, 19, 30, 17),  # 24 kHz
+        ((63, 227, 123), 7, 9, 31, 8),     # 15 kHz
+    ):
+        with open_session(
+            bios_rom=bios_rom,
+            itf_rom=itf_rom,
+            font_rom=font_rom,
+            sound_rom=sound_rom,
+            fd0=FD98_2HD_IMG,
+            cpu="v30",
+            dipsw=dipsw,
+        ) as emu:
+            stub_20l = bytes([
+                0xB8, 0x01, 0x0A, 0xCD, 0x18,  # AH=0Ah AL=01h (20 lines, 80 cols)
+                0xB4, 0x12, 0xCD, 0x18,        # AH=12h (cursor off, re-applies CSRFORM)
+                0xF4,
+            ])
+            snap_20l = _run_stub_after_ipl(emu, stub_20l)
+            assert emu.mem.read_phys(0x053B, 1)[0] == exp_lr_20, (
+                f"AH=0Ah 20L MEMB_CRT_RASTER mismatch: got {emu.mem.read_phys(0x053B, 1)[0]}, exp {exp_lr_20}"
+            )
+            assert (int(snap_20l.gdc.master.csrform[0]) & 0x1F) == exp_lr_20, (
+                f"AH=0Ah 20L Master CSRFORM LR mismatch: {list(snap_20l.gdc.master.csrform)}"
+            )
+            assert int(snap_20l.gdc.crtc_pl) == exp_pl_20
+            assert int(snap_20l.gdc.crtc_bl) == exp_bl_20
+            assert int(snap_20l.gdc.crtc_ssl) == 0
+
+            # Switch back to 25-line mode and confirm LR/053Bh restore cleanly
+            stub_25l = bytes([0xB8, 0x00, 0x0A, 0xCD, 0x18, 0xF4])
+            emu.mem.write_phys(0x10000, stub_25l)
+            emu.regs.update(cs=0x1000, ip=0x0000)
+            emu.breakpoints.add_exec_phys(0x10000 + len(stub_25l) - 1, temporary=True)
+            emu.run_until_break(max_frames=30, render=False)
+            snap_25l = emu.snapshot()
+            assert emu.mem.read_phys(0x053B, 1)[0] == exp_lr_25
+            assert (int(snap_25l.gdc.master.csrform[0]) & 0x1F) == exp_lr_25
+
+    # Verify AH=47h dot / line / rectangle drawing (3-plane color, dashed pattern, lower 200L)
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_2HD_IMG,
+        cpu="v30",
+    ) as emu:
+        def _ucw(on_ptn=5, dotu=0, sx1=0, sy1=0, sx2=0, sy2=0, dot1=0xFFFF, dtyp=2):
+            buf = bytearray(48)
+            buf[0] = on_ptn
+            buf[2] = dotu
+            struct.pack_into("<HH", buf, 0x08, sx1, sy1)
+            struct.pack_into("<HH", buf, 0x16, sx2, sy2)
+            struct.pack_into("<H", buf, 0x20, dot1)
+            buf[0x28] = dtyp
+            return bytes(buf)
+
+        # (1) 3-plane cyan (color=5) rectangle at (552,46)-(631,143), upper 200L (CH=0xB0)
+        #     Pre-fill Plane 1 (Red) with 0xFF to verify off-plane pixels are cleared.
+        # (2) 3-plane dashed horizontal line (GBDOT1=0xF800) at (16,20)-(47,20), color=3 (B+R)
+        # (3) 3-plane dot at (13,21), lower 200L (CH=0x70 -> y=221), color=7
+        # (4) Diagonal line (50,50)-(57,57) on single Plane 2 (CH=0xA0, GBDOTU=3)
+        stub_47 = bytes([
+            # Pre-fill bank 0 Plane 1 (0xB000) with 0xFF
+            0xB0, 0x00, 0xE6, 0xA6,
+            0xB8, 0x00, 0xB0, 0x8E, 0xC0,
+            0x31, 0xFF, 0xB9, 0x00, 0x40, 0xB8, 0xFF, 0xFF, 0xF3, 0xAB,
+            # (1) Rect at 1000:0200, CH=0xB0
+            0xBB, 0x00, 0x02, 0xB5, 0xB0, 0xB4, 0x47, 0xCD, 0x18,
+            # (2) Dashed line at 1000:0240, CH=0xB0
+            0xBB, 0x40, 0x02, 0xB5, 0xB0, 0xB4, 0x47, 0xCD, 0x18,
+            # (3) Dot at 1000:0280, CH=0x70 (lower 200L -> y=221)
+            0xBB, 0x80, 0x02, 0xB5, 0x70, 0xB4, 0x47, 0xCD, 0x18,
+            # (4) Diagonal line at 1000:02C0, CH=0xA0 (single Plane 2, Set)
+            0xBB, 0xC0, 0x02, 0xB5, 0xA0, 0xB4, 0x47, 0xCD, 0x18,
+            0xF4,
+        ])
+        _run_stub_after_ipl(
+            emu,
+            stub_47,
+            mem_init={
+                0x10200: _ucw(on_ptn=5, sx1=552, sy1=46, sx2=631, sy2=143, dot1=0xFFFF, dtyp=2),
+                0x10240: _ucw(on_ptn=3, sx1=16, sy1=20, sx2=47, sy2=20, dot1=0xF800, dtyp=1),
+                0x10280: _ucw(on_ptn=7, sx1=13, sy1=21, sx2=13, sy2=21, dot1=0xFFFF, dtyp=0),
+                0x102C0: _ucw(on_ptn=0, dotu=3, sx1=48, sy1=50, sx2=55, sy2=57, dot1=0xFFFF, dtyp=1),
+            },
+        )
+        p0 = emu.mem.read_gram_plane(0, 0)
+        p1 = emu.mem.read_gram_plane(0, 1)
+        p2 = emu.mem.read_gram_plane(0, 2)
+
+        # (1) Cyan rect (552..631 = bytes 69..78, rows 46..143)
+        assert p0[46 * 80 + 69 : 46 * 80 + 79] == b"\xff" * 10
+        assert p2[143 * 80 + 69 : 143 * 80 + 79] == b"\xff" * 10
+        assert p0[47 * 80 + 69] == 0x80 and p0[47 * 80 + 78] == 0x01
+        assert p1[46 * 80 + 69 : 46 * 80 + 79] == b"\x00" * 10, "AH=47h must clear off-plane on rect"
+        assert p1[47 * 80 + 69] == 0x7F and p1[47 * 80 + 78] == 0xFE
+
+        # (2) Dashed MSB-first line (x=16..47 = bytes 2..5, y=20, pattern 0xF800, color=3 -> P0+P1)
+        assert p0[20 * 80 + 2 : 20 * 80 + 6] == bytes([0xF8, 0x00, 0xF8, 0x00])
+        assert p1[20 * 80 + 2 : 20 * 80 + 6] == bytes([0xFF, 0xFF, 0xFF, 0xFF])  # prefilled 0xFF, Set keeps 0xFF
+        assert p2[20 * 80 + 2 : 20 * 80 + 6] == bytes([0x00, 0x00, 0x00, 0x00])
+
+        # (3) Dot at (13, 221): byte 1, bit 2 (0x04)
+        assert p0[221 * 80 + 1] == 0x04 and p2[221 * 80 + 1] == 0x04
+
+        # (4) Diagonal line (48,50)-(55,57) on Plane 2: byte 6, bits 7..0
+        for step in range(8):
+            assert p2[(50 + step) * 80 + 6] == (0x80 >> step), f"Diagonal step {step} mismatch"
+
+    print("[PASS] 3. INT 18h CRT/20L-mode/cursor/scroll/TVRAM/MSW-protect, CG-ROM/gaiji & Graphics (AH=40h-47h)")
 
 
 def test_int1c_rtc_and_timer(
