@@ -864,10 +864,16 @@ def test_int1f_int19_int1a(
             0x9C, 0x5E,
             0x89, 0x36, 0x08, 0x01, # [0x0108] = FL3
 
-            # INT 19h (RS-232C) init + status + count
+            # INT 19h (RS-232C) init + AH=02h (receive count -> CX=0, AH=0) + AH=04h (receive -> AH=03h timeout)
             0xB4, 0x00, 0xCD, 0x19,
-            0xB4, 0x04, 0xCD, 0x19,
-            0x89, 0x06, 0x0A, 0x01, # [0x010A] = AX (INT 19h AH=04h)
+            0xB9, 0x34, 0x12,       # mov cx, 0x1234 (verify AH=02h clears CX)
+            0xB8, 0x5A, 0x02,       # mov ax, 0x025A (AH=02h, AL=0x5A preserved)
+            0xCD, 0x19,
+            0x89, 0x06, 0x0A, 0x01, # [0x010A] = AX (INT 19h AH=02h)
+            0x89, 0x0E, 0x10, 0x01, # [0x0110] = CX (INT 19h AH=02h count)
+            0xB8, 0xA5, 0x04,       # mov ax, 0x04A5 (AH=04h, AL=0xA5 preserved)
+            0xCD, 0x19,
+            0x89, 0x06, 0x12, 0x01, # [0x0112] = AX (INT 19h AH=04h -> AH=03h)
 
             # INT 1Ah (Printer) init + sense
             0xB4, 0x10, 0xCD, 0x1A,
@@ -888,14 +894,19 @@ def test_int1f_int19_int1a(
             },
         )
 
-        vals = struct.unpack("<8H", emu.mem.read_phys(0x10100, 16))
-        ax1, fl1, ax2, fl2, fl3, ax19, ax1a_init, ax1a_sense = vals
+        vals = struct.unpack("<10H", emu.mem.read_phys(0x10100, 20))
+        ax1, fl1, ax2, fl2, fl3, ax19_cnt, ax1a_init, ax1a_sense, cx19_cnt, ax19_recv = vals
         assert (fl1 & 1) == 0 and (ax1 >> 8) == 0, f"INT 1Fh write failed: AX={ax1:04X} FL={fl1:04X}"
         assert (fl2 & 1) == 0 and (ax2 >> 8) == 0, f"INT 1Fh read failed: AX={ax2:04X} FL={fl2:04X}"
         assert emu.mem.read_phys(0x21000, 257) == pattern, "INT 1Fh AH=90h 257-byte round-trip mismatch!"
         assert not snap.sys_io.a20_enabled, "A20 should be OFF after INT 1Fh AH=90h return"
         assert (fl3 & 1) == 1, "Unsupported INT 1Fh AH=00h must set CF=1"
-        assert (ax19 >> 8) == 0, f"INT 19h AH=04h expected AH=0, got {ax19:04X}"
+        assert ax19_cnt == 0x005A and cx19_cnt == 0, (
+            f"INT 19h AH=02h expected AX=005A CX=0000, got AX={ax19_cnt:04X} CX={cx19_cnt:04X}"
+        )
+        assert ax19_recv == 0x03A5, (
+            f"INT 19h AH=04h (no data) expected AX=03A5, got AX={ax19_recv:04X}"
+        )
         assert (ax1a_init >> 8) == 1 and (ax1a_sense >> 8) == 1, "INT 1Ah printer ready expected AH=1"
 
         # Verify INT 1Ah vector begins with canonical 3-byte MS-DOS prologue (`FB 1E 52`)

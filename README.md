@@ -74,8 +74,8 @@ python3 tools/qb_dospatch.py --check path/to/dos33d.img
 python3 tools/qb_dospatch.py path/to/dos33d.img -o path/to/dos33d_patched.img
 ```
 
-対応フォーマット: Raw `.img` (FDD/HDD), Anex86 `.fdi` / `.hdi`, T98-Next `.nhd`, T98 `.thd`, Virtual98 `.vhd`
-対応 MS-DOS: NEC MS-DOS 3.10–3.30C, 3.30D, 5.00A, 5.00A-H
+対応フォーマット: Raw `.img` (FDD/HDD), Anex86 `.fdi` / `.hdi`, T98-Next `.nhd`, T98 `.thd`, Virtual98 `.vhd`, 単体バイナリ (`.exe` / `.com` / `.lib` / `.sys`)
+対応対象: NEC MS-DOS 3.10–3.30C, 3.30D, 5.00A, 5.00A-H (`IO.SYS`), MS-DOS版 N88-BASIC(86) (`N88BASIC.EXE` / `BASICC.COM` / `N88BASIC.LIB`)
 
 ---
 

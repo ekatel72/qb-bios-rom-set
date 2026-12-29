@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import zipfile
@@ -44,6 +45,7 @@ if str(REPO_ROOT) not in sys.path:
 from tools import qb_dospatch  # noqa: E402
 from tools.qb_harness import (  # noqa: E402
     DEFAULT_FFI_LIB,
+    DEFAULT_MEMSW,
     DEFAULT_PROMPT_RE,
     QuteBee,
     build_test_config_toml,
@@ -66,6 +68,7 @@ DOS50_D1_FDI = BIN98 / "nec_msdos50A_SIP_applied" / "dos5_1.fdi"
 DOS50_D3_FDI = BIN98 / "nec_msdos50A_SIP_applied" / "dos5_3.fdi"
 DOS50AH_D1_FDI = BIN98 / "nec_msdos50AH_dispelled" / "msdos1.fdi"
 SASI_NP128_THD = BIN98 / "np128.thd"
+DOSBASIC_FDI = BIN98 / "dosbasic.fdi"
 PC98DEMO_ZIP = BIN98 / "pc98demo.zip"
 
 MSDOS_PROMPT_RE = re.compile(r"^[A-Z]:?(?:\\[^\n]*)?>\s*$")
@@ -377,6 +380,91 @@ def test_representative_games(
     print(f"[PASS] 5. Representative PC-98 games booted into graphics mode: {', '.join(ran)}")
 
 
+def test_n88basic_msdos_phase1(
+    bios_rom: Path,
+    itf_rom: Path,
+    font_rom: Path,
+    sound_rom: Path,
+    patched_33d: Path,
+    tmp_dir: Path,
+) -> None:
+    if not DOSBASIC_FDI.is_file():
+        print("[SKIP] 6. dosbasic.fdi not present")
+        return
+
+    patched_basic = tmp_dir / "dosbasic_qb_patched.fdi"
+    assert qb_dospatch.main(["--check", str(DOSBASIC_FDI)]) == 0
+    assert qb_dospatch.main([str(DOSBASIC_FDI), "-o", str(patched_basic)]) == 0
+    assert qb_dospatch.main(["--check", str(patched_basic)]) == 2
+
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=patched_33d,
+        fd1=patched_basic,
+        memsw=DEFAULT_MEMSW,
+        enable_sound86=True,
+        disable_audio_synth=False,
+        cpu="i286",
+        ext_mem_kb=2048,
+    ) as emu:
+        _boot_to_msdos_prompt(emu)
+        emu.type_text("B:\rN88BASIC /E:SOUND\r", hold_frames=2, interval_frames=2, render=False)
+        emu.step_frames(300, render=False)
+        scr = emu.read_text_screen_utf8()
+        assert "N-88 BASIC(86)" in scr and "Ok" in scr, f"N88BASIC /E:SOUND failed:\n{scr}"
+
+        # Verify all 17 LIO vectors loaded cleanly from F990:0000 without IVT corruption
+        for vec in list(range(0xA0, 0xB0)) + [0xCE]:
+            off, seg = struct.unpack("<HH", emu.mem.read_phys(vec * 4, 4))
+            assert (seg, off) == (0xF990, 0x0048), (
+                f"LIO vector INT {vec:02X}h mismatch: {seg:04X}:{off:04X}"
+            )
+
+        # Arithmetic, safe Phase 1 LIO stub calls, and Sound BIOS PLAY
+        emu.type_text(
+            "PRINT 123+456\rSCREEN 3:PSET(10,10),7:LINE(0,0)-(50,50),5:PRINT \"STUBOK\"\r"
+            "CLEAR &H800\rPLAY ALLOC 256,256,256,128,128,128\r",
+            hold_frames=2,
+            interval_frames=2,
+            render=False,
+        )
+        emu.step_frames(120, render=False)
+        scr2 = emu.read_text_screen_utf8()
+        assert "579" in scr2 and "STUBOK" in scr2, f"N88BASIC command execution failed:\n{scr2}"
+        assert "Illegal function call" not in scr2 and "Syntax error" not in scr2, scr2
+
+        emu.type_text("PLAY \"O4CDEFG\"\r", hold_frames=2, interval_frames=2, render=False)
+        peak = 0.0
+        nz = 0
+        for _ in range(180):
+            emu.step_frame(render=False)
+            samples, *_ = emu.audio_view()
+            if len(samples):
+                p = max(abs(x) for x in samples)
+                if p > 0.005:
+                    nz += 1
+                if p > peak:
+                    peak = p
+        assert peak > 0.15 and nz >= 60, f"N88BASIC /E:SOUND PLAY audio weak: peak={peak:.4f}, nz={nz}"
+
+        # Return to DOS and launch BASICC.COM compiler
+        emu.type_text("SYSTEM\r", hold_frames=2, interval_frames=2, render=False)
+        emu.step_frames(120, render=False)
+        emu.type_text("BASICC\r", hold_frames=2, interval_frames=2, render=False)
+        emu.step_frames(180, render=False)
+        scr3 = emu.read_text_screen_utf8()
+        assert "N88-BASIC(86) Compiler" in scr3 and "Source filename" in scr3, (
+            f"BASICC.COM failed to start:\n{scr3}"
+        )
+
+    print(
+        f"[PASS] 6. MS-DOS N88-BASIC(86) (/E:SOUND, 17 LIO IVT, PLAY peak={peak:.3f}) & BASICC.COM on 4-ROM QB-BIOS"
+    )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="MS-DOS & application compatibility suite.")
     parser.add_argument("--bios", type=Path, default=DEFAULT_BIOS_ROM)
@@ -395,6 +483,7 @@ def main(argv: list[str] | None = None) -> int:
         test_msdos500a_and_himem(args.bios, args.itf, args.font, args.sound)
         test_sasi_hdd_and_fd_filer(args.bios, args.itf, args.font, args.sound)
         test_representative_games(args.bios, args.itf, args.font, args.sound)
+        test_n88basic_msdos_phase1(args.bios, args.itf, args.font, args.sound, patched_33d, tmp_dir)
     print("\nALL NEC MS-DOS (3.3D/5.00A/5.00A-H, HIMEM.SYS, SASI HDD, APPS) TESTS PASSED.")
     return 0
 

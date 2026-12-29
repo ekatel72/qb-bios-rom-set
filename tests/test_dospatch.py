@@ -42,6 +42,7 @@ BIN98_DIR = REPO_ROOT / "emu" / "bin98"
 DOS33D_IMG = BIN98_DIR / "dos33d.img"
 DOS33D_DISPELLED_IMG = BIN98_DIR / "dos33d_dispelled.img"
 DOS50_SIP_IMG = BIN98_DIR / "dos50_sip_applied.img"
+DOSBASIC_FDI = BIN98_DIR / "dosbasic.fdi"
 FD98_IMG = BIN98_DIR / "fd98_2hd.img"
 
 MSDOS_PROMPT_RE = re.compile(r"^[A-Z]:?(?:\\[^\n]*)?>\s*$")
@@ -183,6 +184,49 @@ def _test_cli_and_fdi(tmp_dir: Path) -> Path:
     assert fdi_out[:0x1000] == bytes(fdi_hdr), "FDI header was altered!"
     assert fdi_out[0x1000:] == dst_bytes, "FDI body mismatch vs raw patched image!"
     print("  [PASS] Anex86 .fdi (4096B header) patching verified")
+
+    # Verify N88-BASIC(86) disk image (dosbasic.fdi) & standalone EXE/COM patching
+    if DOSBASIC_FDI.is_file():
+        bas_orig_hash = _sha256(DOSBASIC_FDI)
+        assert qb_dospatch.main(["--check", str(DOSBASIC_FDI)]) == 0
+        bas_patched = tmp_dir / "dosbasic_qb_patched.fdi"
+        assert qb_dospatch.main([str(DOSBASIC_FDI), "-o", str(bas_patched)]) == 0
+        assert _sha256(DOSBASIC_FDI) == bas_orig_hash, "Source dosbasic.fdi was modified!"
+        assert qb_dospatch.main(["--check", str(bas_patched)]) == 2
+
+        # Exact 9-byte diff: BASICC.COM (2B: 1E EB -> EB 28)
+        #   + N88BASIC.EXE #1 (2B code + 1B checksum low byte: AC12 -> ACF8)
+        #   + N88BASIC.EXE #2 (2B code + 2B checksum: AE59 -> AF3F)
+        b_src = DOSBASIC_FDI.read_bytes()
+        b_dst = bas_patched.read_bytes()
+        assert len(b_src) == len(b_dst)
+        b_diffs = [i for i in range(len(b_src)) if b_src[i] != b_dst[i]]
+        assert len(b_diffs) == 9, f"Expected exact 9-byte diff in dosbasic.fdi, got {len(b_diffs)}"
+
+        # Standalone N88BASIC.EXE & BASICC.COM patching (non-destructive)
+        with DOSBASIC_FDI.open("rb") as f:
+            head = f.read(4096)
+            cont = qb_dospatch.detect_container(DOSBASIC_FDI.stat().st_size, head, ".fdi")
+            vol = qb_dospatch.find_fat_volumes(f, cont, DOSBASIC_FDI.stat().st_size)[0]
+            n88_raw, _ = vol.read_file(*vol.find_root_file(b"N88BASICEXE"))
+            bc_raw, _ = vol.read_file(*vol.find_root_file(b"BASICC  COM"))
+        n88_src = tmp_dir / "N88BASIC.EXE"
+        n88_dst = tmp_dir / "N88BASIC_patched.EXE"
+        n88_src.write_bytes(n88_raw)
+        assert qb_dospatch.main(["--check", str(n88_src)]) == 0
+        assert qb_dospatch.main([str(n88_src), "-o", str(n88_src)]) == 1
+        assert qb_dospatch.main([str(n88_src), "-o", str(n88_dst)]) == 0
+        assert n88_src.read_bytes() == n88_raw
+        assert qb_dospatch.main(["--check", str(n88_dst)]) == 2
+
+        bc_src = tmp_dir / "BASICC.COM"
+        bc_dst = tmp_dir / "BASICC_patched.COM"
+        bc_src.write_bytes(bc_raw)
+        assert qb_dospatch.main(["--check", str(bc_src)]) == 0
+        assert qb_dospatch.main([str(bc_src), "-o", str(bc_dst)]) == 0
+        assert bc_src.read_bytes() == bc_raw
+        assert qb_dospatch.main(["--check", str(bc_dst)]) == 2
+        print("  [PASS] N88BASIC.EXE (dual check + checksums) & BASICC.COM FDI/standalone patching verified")
 
     return patched_img
 

@@ -18,9 +18,9 @@
 ;
 ;   [Section 2: .bios_f800]   ROM+0x10000..0x157FF (0xF8000-0xFD7FF, 22 KB)
 ;     - CS=0xF800 addressing (`vstart=0x0000`)
-;     - F800:0000..194F: BIOS runtime handlers (IRQ, INT 1Bh, ext ROM, boot)
-;     - F800:1950..19FF: LIO compatibility entry table stub (0xF9950)
-;     - F800:1A00..57FF: BIOS INT 18h/19h/1Ah/1Ch/1Fh handlers
+;     - F800:0000..18FF: BIOS runtime handlers (IRQ, INT 1Bh, ext ROM, boot)
+;     - F800:1900..194A: PC-98 LIO vector table header (F990:0000) & safe IRET stub
+;     - F800:194B..57FF: BIOS INT 18h/19h/1Ah/1Ch/1Fh handlers
 ;
 ;   [Section 3: .bios_fd80]   ROM+0x15800..0x17FFF (0xFD800-0xFFFFF, 10 KB)
 ;     - CS=0xFD80 addressing (`vstart=0x0000`)
@@ -56,7 +56,7 @@ OFF_BASIC_ID            equ     0x0200
 OFF_COPYRIGHT_PLACEHOLDER equ   0x0DD8
 
 ; Fixed ROM offsets inside .bios_f800 (CS = 0xF800)
-OFF_LIO_TABLE           equ     0x1950  ; Physical 0xF9950
+OFF_LIO_TABLE           equ     0x1900  ; Physical 0xF9900 (F990:0000)
 
 ; Fixed ROM offsets inside .bios_fd80 (CS = 0xFD80)
 OFF_KEY_TABLE           equ     0x0E00  ; Physical 0xFE600 (0x300 bytes)
@@ -121,22 +121,45 @@ bios_f800_start:
 %include "ext_rom_scan.asm"
 %include "boot.asm"
 
-; Pad up to LIO compatibility table at F800:1950 (physical 0xF9950)
+; Pad up to PC-98 LIO vector table header at F800:1900 (physical 0xF9900 / F990:0000)
 %if ($ - $$) > OFF_LIO_TABLE
-        %error "bios_f800 pre-LIO code exceeded 0x1950 bytes!"
+        %error "bios_f800 pre-LIO code exceeded 0x1900 bytes!"
 %endif
         times   (OFF_LIO_TABLE - ($ - $$)) db 0xFF
 
-; F800:1950 (0xF9950): LIO compatibility jump/stub table reservation
-lio_compat_entry:
-        ; 16 safe RETF stubs (3 bytes each = 48 bytes) for LIO entry points
-        %rep 16
-        retf
-        nop
-        nop
-        %endrep
+; F800:1900 (0xF9900 / F990:0000): PC-98 LIO Interrupt Vector Table Header
+; Read by N88BASIC.EXE LIO loader at startup:
+;   +0x00 (u16): Vector count (low byte AL = 17 = 0x11)
+;   +0x02 (u16): Reserved (0x0000)
+;   +0x04..0x47: 17 entries of (INT number:u16, handler offset in F990h:u16)
+;   +0x48..    : Phase 1 safe IRET stub (returns AH=00h OK)
+lio_table_header:
+        dw      17                      ; +0x00: 17 LIO vectors (INT A0h..AFh, INT CEh)
+        dw      0x0000                  ; +0x02: Reserved
+        dw      0x00A0, lio_stub_off    ; INT A0h: GINIT
+        dw      0x00A1, lio_stub_off    ; INT A1h: GSCREEN
+        dw      0x00A2, lio_stub_off    ; INT A2h: GVIEW
+        dw      0x00A3, lio_stub_off    ; INT A3h: GCOLOR1
+        dw      0x00A4, lio_stub_off    ; INT A4h: GCOLOR2
+        dw      0x00A5, lio_stub_off    ; INT A5h: GCLS
+        dw      0x00A6, lio_stub_off    ; INT A6h: GPSET
+        dw      0x00A7, lio_stub_off    ; INT A7h: GLINE
+        dw      0x00A8, lio_stub_off    ; INT A8h: GCIRCLE
+        dw      0x00A9, lio_stub_off    ; INT A9h: GPAINT1
+        dw      0x00AA, lio_stub_off    ; INT AAh: GPAINT2
+        dw      0x00AB, lio_stub_off    ; INT ABh: GGET
+        dw      0x00AC, lio_stub_off    ; INT ACh: GPUT1
+        dw      0x00AD, lio_stub_off    ; INT ADh: GPUT2
+        dw      0x00AE, lio_stub_off    ; INT AEh: GROLL
+        dw      0x00AF, lio_stub_off    ; INT AFh: GPOINT2
+        dw      0x00CE, lio_stub_off    ; INT CEh: GCOPY
 
-; BIOS INT handlers in the 16 KB region after LIO (F800:1980..57FF)
+lio_stub_off            equ     ($ - lio_table_header)
+lio_stub_iret:
+        xor     ax, ax                  ; Return AH=00h (OK), AL=00h
+        iret
+
+; BIOS INT handlers in the region after LIO (F800:194B..57FF)
 %include "int18_crt_kbd.asm"
 %include "int1c_rtc_timer.asm"
 %include "int19_rs232.asm"

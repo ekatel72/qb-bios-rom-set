@@ -4,8 +4,8 @@
 Tests 100% clean-room 4-ROM operation (`qb_font.rom` + `qb_sound.rom` +
 `qb_itf.rom` + `qb_bios.rom`, zero real NEC/EPSON ROMs):
   1) Exact 96 KB binary layout (0x18000 bytes), fixed compatibility offsets
-     (E800:0000 INT 1Eh, E800:0DD8 55-byte copyright placeholder, F800:1950 LIO
-     stubs, FD80:0000 2B NOP fallthrough, FD80:0E00 key table, FD80:1AAF 2HD
+     (E800:0000 INT 1Eh, E800:0DD8 55-byte copyright placeholder, F800:1900 LIO
+     vector table header, FD80:0000 2B NOP fallthrough, FD80:0E00 key table, FD80:1AAF 2HD
      table, FD80:1AD7 2DD table, FFFF:0000 reset vector), clean-room checks, and
      preserved unused regions at legacy check offsets (F000:0000, F400:0000,
      F520:018E, FD80:17C0).
@@ -134,7 +134,25 @@ def test_binary_layout(bios_rom: Path) -> None:
         )
 
     # 4. Fixed PC-9801 compatibility offsets
-    assert data[0x11950] == 0xCB, "Expected RETF stub at F800:1950 (0xF9950 LIO)"
+    # PC-98 LIO vector table header at F800:1900 (F990:0000 / physical 0xF9900):
+    #   +0x00: count=17 (0x0011), +0x02: reserved=0, +0x04..0x47: 17 * (int_num, off)
+    #   +0x48: safe IRET stub (`xor ax, ax; iret` = 31 C0 CF)
+    lio_cnt, lio_res = struct.unpack_from("<HH", data, 0x11900)
+    assert (lio_cnt, lio_res) == (17, 0), (
+        f"Unexpected LIO header at F990:0000: count={lio_cnt}, reserved={lio_res}"
+    )
+    expected_lio_ints = list(range(0xA0, 0xB0)) + [0xCE]
+    for idx, exp_int in enumerate(expected_lio_ints):
+        vec_num, vec_off = struct.unpack_from("<HH", data, 0x11904 + idx * 4)
+        assert vec_num == exp_int, (
+            f"LIO entry {idx} INT mismatch: got 0x{vec_num:04X}, expected 0x{exp_int:04X}"
+        )
+        assert vec_off == 0x0048, (
+            f"LIO entry {idx} stub offset mismatch: got 0x{vec_off:04X}, expected 0x0048"
+        )
+    assert data[0x11948:0x1194B] == bytes([0x31, 0xC0, 0xCF]), (
+        f"Expected safe LIO IRET stub at F990:0048, got {data[0x11948:0x1194B].hex()}"
+    )
     assert data[0x15800:0x15802] == b"\x90\x90", (
         "Expected 2-byte NOP fallthrough at FD80:0000 for FD80:0000 / FD80:0002 compat"
     )
