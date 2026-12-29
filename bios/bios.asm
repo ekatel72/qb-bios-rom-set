@@ -14,7 +14,10 @@
 ;     - E800:0000: INT 1Eh boot-failure message handler
 ;     - E800:0200: Clean-room QB-BIOS ROM header
 ;     - E800:0DD8: 55-byte copyright placeholder (`<-- Copyright is here ...>`)
-;     - Remaining area (including F000:0000, F400:0000, F520:018E): 0xFF pad
+;     - F000:0000..0FFF (ROM+0x08000..0x08FFF): 4 KB clean-room deterministic
+;                  PRNG table (data-only; for PC-98 games that read F000:0000
+;                  ROM bytes as a noise/RNG source, e.g. BEEP noise SEs)
+;     - Remaining area (including F400:0000, F520:018E): 0xFF pad
 ;
 ;   [Section 2: .bios_f800]   ROM+0x10000..0x157FF (0xF8000-0xFD7FF, 22 KB)
 ;     - CS=0xF800 addressing (`vstart=0x0000`)
@@ -54,6 +57,8 @@ BIOS_STACK_TOP          equ     0x00FE
 ; Fixed ROM offsets inside .basic_area (CS = 0xE800)
 OFF_BASIC_ID            equ     0x0200
 OFF_COPYRIGHT_PLACEHOLDER equ   0x0DD8
+OFF_F000_NOISE_TABLE    equ     0x8000  ; Physical 0xF0000 (F000:0000, 4 KB)
+F000_NOISE_TABLE_SIZE   equ     0x1000
 
 ; Fixed ROM offsets inside .bios_f800 (CS = 0xF800)
 OFF_LIO_TABLE           equ     0x1900  ; Physical 0xF9900 (F990:0000)

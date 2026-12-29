@@ -8,9 +8,15 @@
 ;   E800:0200  Clean-room QB-BIOS ROM SET identification header
 ;   E800:0DD8  55-byte copyright placeholder matching the exact length of the
 ;              historical 55-byte banner slot, plus CR/LF/NUL.
-;   Remaining bytes (including E800:0E12..FFFF — specifically keeping F000:0000,
-;   F400:0000, and F520:018E unused) are 0xFF-padded so no QB-BIOS code or data
-;   ever collides with those offsets.
+;   F000:0000..0FFF (E800:8000..8FFF): 4 KB clean-room deterministic xorshift32
+;              PRNG data table (non-executable data). Some PC-98 games (e.g.
+;              Jushin Logus) read raw bytes from F000:0000..0FFF as an entropy
+;              source for BEEP noise / RNG; 0xFF-only padding would make PIT
+;              frequency modulation stall at DC. Because this is pure data,
+;              external patches overwriting F000:0000 still never collide with
+;              executable BIOS code.
+;   Remaining bytes (including F400:0000 and F520:018E) are 0xFF-padded so no
+;   QB-BIOS code or data collides with those offsets.
 ; =============================================================================
 
 basic_area_start:
@@ -112,8 +118,37 @@ copyright_placeholder_end:
 %endif
 
 ; -----------------------------------------------------------------------------
-; Pad remainder of 64 KB BASIC area (0xE8000-0xF7FFF) with 0xFF
-; Keeps F000:0000 (+0x8000), F400:0000 (+0xC000), F520:018E (+0xD38E) unused.
+; Pad to E800:8000 (F000:0000, physical 0xF0000) with 0xFF
+; -----------------------------------------------------------------------------
+%if ($ - $$) > OFF_F000_NOISE_TABLE
+        %error "basic_stub.asm exceeded OFF_F000_NOISE_TABLE (0x8000)!"
+%endif
+        times   (OFF_F000_NOISE_TABLE - ($ - $$)) db 0xFF
+
+; -----------------------------------------------------------------------------
+; F000:0000..0FFF (4 KB): Clean-room deterministic xorshift32 PRNG data table
+; -----------------------------------------------------------------------------
+; Pure non-executable entropy table (seed 0x51423938 = "QB98") providing
+; well-distributed 0x00..0xFF bytes for legacy software that samples ROM bytes
+; at F000:0000..0FFF as a pseudo-random / noise generator.
+; -----------------------------------------------------------------------------
+f000_noise_table:
+%assign _prng 0x51423938
+%rep F000_NOISE_TABLE_SIZE
+        %assign _prng (_prng ^ ((_prng << 13) & 0xFFFFFFFF))
+        %assign _prng (_prng ^ (_prng >> 17))
+        %assign _prng (_prng ^ ((_prng << 5) & 0xFFFFFFFF))
+        db      (_prng & 0xFF)
+%endrep
+f000_noise_table_end:
+
+%if (f000_noise_table_end - f000_noise_table) != F000_NOISE_TABLE_SIZE
+        %error "f000_noise_table size mismatch: expected 0x1000 (4096) bytes"
+%endif
+
+; -----------------------------------------------------------------------------
+; Pad remainder of 64 KB BASIC area (0xF1000-0xF7FFF) with 0xFF
+; Keeps F400:0000 (+0xC000) and F520:018E (+0xD38E) unused.
 ; -----------------------------------------------------------------------------
 %if ($ - $$) > BASIC_AREA_SIZE
         %error "basic_area exceeded 0x10000 (64 KB)!"

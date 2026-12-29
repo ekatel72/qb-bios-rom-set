@@ -6,9 +6,10 @@ Tests 100% clean-room 4-ROM operation (`qb_font.rom` + `qb_sound.rom` +
   1) Exact 96 KB binary layout (0x18000 bytes), fixed compatibility offsets
      (E800:0000 INT 1Eh, E800:0DD8 55-byte copyright placeholder, F800:1900 LIO
      vector table header, FD80:0000 2B NOP fallthrough, FD80:0E00 key table, FD80:1AAF 2HD
-     table, FD80:1AD7 2DD table, FFFF:0000 reset vector), clean-room checks, and
-     preserved unused regions at legacy check offsets (F000:0000, F400:0000,
-     F520:018E, FD80:17C0).
+     table, FD80:1AD7 2DD table, FFFF:0000 reset vector), clean-room checks,
+     the 4 KB F000:0000 clean-room PRNG table (for games sampling ROM bytes as
+     BEEP noise / RNG), and preserved unused regions at legacy check offsets
+     (F400:0000, F520:018E, FD80:17C0).
   2) FDD IPL bootstrap to 1FC0:0000 (byte-for-byte 1024 B IPL match & 0000:0584):
        - 2HD 1.25 MB (`fd98_2hd.img`, V30 & i286+2MB)
        - 1.44 MB 512 B/sector (`fd98_144.img`, V30)
@@ -121,9 +122,26 @@ def test_binary_layout(bios_rom: Path) -> None:
         f"Unexpected copyright placeholder at +0x00DD8: {got_ph!r}"
     )
 
-    # 3. Legacy check offsets remain unused (0xFF) so user patches never collide with code
+    # 3a. F000:0000..0FFF (ROM+0x08000..0x08FFF): 4 KB deterministic clean-room
+    #     xorshift32 PRNG data table (non-executable entropy source for games
+    #     such as Jushin Logus that read F000:0000..0FFF for BEEP noise SEs).
+    prng_state = 0x51423938
+    expected_noise = bytearray(0x1000)
+    for idx in range(0x1000):
+        prng_state ^= (prng_state << 13) & 0xFFFFFFFF
+        prng_state ^= prng_state >> 17
+        prng_state ^= (prng_state << 5) & 0xFFFFFFFF
+        expected_noise[idx] = prng_state & 0xFF
+    got_noise = data[0x08000:0x09000]
+    assert got_noise == bytes(expected_noise), (
+        "F000:0000..0FFF PRNG noise table did not match expected xorshift32 sequence"
+    )
+    assert len(set(got_noise)) >= 250, (
+        f"F000:0000..0FFF PRNG table has low byte diversity: {len(set(got_noise))}"
+    )
+
+    # 3b. Remaining legacy check offsets stay unused (0xFF) so user patches never collide with code
     for label, off, length in (
-        ("F000:0000 (ROM+0x08000)", 0x08000, 0x26),
         ("F400:0000 (ROM+0x0C000)", 0x0C000, 0x26),
         ("F520:018E (ROM+0x0D38E)", 0x0D38E, 0x27),
         ("FD80:17C0 (ROM+0x16FC0)", 0x16FC0, 0x10),
