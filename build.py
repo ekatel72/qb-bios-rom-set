@@ -54,6 +54,7 @@ def run_tests() -> None:
         [sys.executable, "tests/test_itf.py"],
         [sys.executable, "tests/test_bios_boot.py"],
         [sys.executable, "tests/test_bios_int.py"],
+        [sys.executable, "tests/test_lio.py"],
         [
             sys.executable,
             "tests/test_boot_freedos.py",

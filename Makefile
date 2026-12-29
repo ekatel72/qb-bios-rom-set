@@ -56,6 +56,7 @@ test: all
 	$(PYTHON) tests/test_itf.py
 	$(PYTHON) tests/test_bios_boot.py
 	$(PYTHON) tests/test_bios_int.py
+	$(PYTHON) tests/test_lio.py
 	$(PYTHON) tests/test_boot_freedos.py --bios $(BIOS_ROM) --itf $(ITF_ROM) --font $(FONT_ROM) --sound $(SOUND_ROM) --cpu i286 --ext-mem-kb 4096
 	$(PYTHON) tests/test_boot_msdos.py
 

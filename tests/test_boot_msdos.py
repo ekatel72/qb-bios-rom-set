@@ -417,15 +417,16 @@ def test_n88basic_msdos_phase1(
         assert "N-88 BASIC(86)" in scr and "Ok" in scr, f"N88BASIC /E:SOUND failed:\n{scr}"
 
         # Verify all 17 LIO vectors loaded cleanly from F990:0000 without IVT corruption
-        for vec in list(range(0xA0, 0xB0)) + [0xCE]:
+        for idx, vec in enumerate(list(range(0xA0, 0xB0)) + [0xCE]):
             off, seg = struct.unpack("<HH", emu.mem.read_phys(vec * 4, 4))
-            assert (seg, off) == (0xF990, 0x0048), (
-                f"LIO vector INT {vec:02X}h mismatch: {seg:04X}:{off:04X}"
+            exp_off = 0x0048 + idx * 5
+            assert (seg, off) == (0xF990, exp_off), (
+                f"LIO vector INT {vec:02X}h mismatch: {seg:04X}:{off:04X} (expected F990:{exp_off:04X})"
             )
 
-        # Arithmetic, safe Phase 1 LIO stub calls, and Sound BIOS PLAY
+        # Arithmetic, live LIO graphics (PSET/LINE/POINT), and Sound BIOS PLAY
         emu.type_text(
-            "PRINT 123+456\rSCREEN 3:PSET(10,10),7:LINE(0,0)-(50,50),5:PRINT \"STUBOK\"\r"
+            "PRINT 123+456\rSCREEN 3,0,0,1:CLS 2:PSET(10,10),7:LINE(0,0)-(50,50),5:PRINT \"LIOOK\";POINT(10,10)\r"
             "CLEAR &H800\rPLAY ALLOC 256,256,256,128,128,128\r",
             hold_frames=2,
             interval_frames=2,
@@ -433,7 +434,7 @@ def test_n88basic_msdos_phase1(
         )
         emu.step_frames(120, render=False)
         scr2 = emu.read_text_screen_utf8()
-        assert "579" in scr2 and "STUBOK" in scr2, f"N88BASIC command execution failed:\n{scr2}"
+        assert "579" in scr2 and "LIOOK 5" in scr2, f"N88BASIC command execution failed:\n{scr2}"
         assert "Illegal function call" not in scr2 and "Syntax error" not in scr2, scr2
 
         emu.type_text("PLAY \"O4CDEFG\"\r", hold_frames=2, interval_frames=2, render=False)

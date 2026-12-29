@@ -9,11 +9,18 @@
 ;   nasm -f bin -I bios/ bios/bios.asm -o build/qb_bios.rom
 ;
 ; Exact 96 KB (98,304 bytes / 0x18000) physical layout:
-;   [Section 1: .basic_area]  ROM+0x00000..0x0FFFF (0xE8000-0xF7FFF, 64 KB)
+;   [Section 1a: .basic_area] ROM+0x00000..0x00FFF (0xE8000-0xE8FFF, 4 KB)
 ;     - CS=0xE800 addressing (`vstart=0x0000`)
 ;     - E800:0000: INT 1Eh boot-failure message handler
 ;     - E800:0200: Clean-room QB-BIOS ROM header
 ;     - E800:0DD8: 55-byte copyright placeholder (`<-- Copyright is here ...>`)
+;
+;   [Section 1b: .lio_area]   ROM+0x01000..0x07FFF (0xE9000-0xEFFFF, 28 KB)
+;     - CS=0xE900 addressing (`vstart=0x0000`)
+;     - Complete clean-room PC-9801 Graphics LIO (INT A0h..AFh, INT CEh)
+;
+;   [Section 1c: .basic_tail] ROM+0x08000..0x0FFFF (0xF0000-0xF7FFF, 32 KB)
+;     - CS=0xF000 addressing (`vstart=0x0000`)
 ;     - F000:0000..0FFF (ROM+0x08000..0x08FFF): 4 KB clean-room deterministic
 ;                  PRNG table (data-only; for PC-98 games that read F000:0000
 ;                  ROM bytes as a noise/RNG source, e.g. BEEP noise SEs)
@@ -22,8 +29,9 @@
 ;   [Section 2: .bios_f800]   ROM+0x10000..0x157FF (0xF8000-0xFD7FF, 22 KB)
 ;     - CS=0xF800 addressing (`vstart=0x0000`)
 ;     - F800:0000..18FF: BIOS runtime handlers (IRQ, INT 1Bh, ext ROM, boot)
-;     - F800:1900..194A: PC-98 LIO vector table header (F990:0000) & safe IRET stub
-;     - F800:194B..57FF: BIOS INT 18h/19h/1Ah/1Ch/1Fh handlers
+;     - F800:1900..199C: PC-98 LIO vector table header (F990:0000) & 17 FAR JMP
+;                        trampolines to SEG_LIO (0xE900)
+;     - F800:199D..57FF: BIOS INT 18h/19h/1Ah/1Ch/1Fh handlers
 ;
 ;   [Section 3: .bios_fd80]   ROM+0x15800..0x17FFF (0xFD800-0xFFFFF, 10 KB)
 ;     - CS=0xFD80 addressing (`vstart=0x0000`)
@@ -41,11 +49,14 @@
 ; -----------------------------------------------------------------------------
 ; Shared Segment & Fixed Offset Constants
 ; -----------------------------------------------------------------------------
-BASIC_AREA_SIZE         equ     0x10000 ; 64 KB (0xE8000-0xF7FFF)
+BASIC_HEAD_SIZE         equ     0x1000  ; 4 KB  (0xE8000-0xE8FFF)
+LIO_AREA_SIZE           equ     0x7000  ; 28 KB (0xE9000-0xEFFFF)
+BASIC_TAIL_SIZE         equ     0x8000  ; 32 KB (0xF0000-0xF7FFF)
 BIOS_F800_SIZE          equ     0x5800  ; 22 KB (0xF8000-0xFD7FF)
 BIOS_FD80_SIZE          equ     0x2800  ; 10 KB (0xFD800-0xFFFFF)
 
 SEG_BASIC               equ     0xE800
+SEG_LIO                 equ     0xE900
 SEG_BIOS_F800           equ     0xF800
 SEG_BIOS_FD80           equ     0xFD80
 SEG_TVRAM               equ     0xA000
@@ -111,15 +122,54 @@ WA_F2DD_PTR             equ     0x05CC  ; Far pointer to 2DD param table (FD80:1
 WA_F2HD_PTR             equ     0x05F8  ; Far pointer to 2HD param table (FD80:1AAF)
 
 ; =============================================================================
-; SECTION 1: 0xE8000 - 0xF7FFF (64 KB, CS = 0xE800)
+; SECTION 1a: 0xE8000 - 0xE8FFF (4 KB, CS = 0xE800)
 ; =============================================================================
 section .basic_area vstart=0x0000
 %include "basic_stub.asm"
 
 ; =============================================================================
+; SECTION 1b: 0xE9000 - 0xEFFFF (28 KB, CS = 0xE900) — Graphics LIO Implementation
+; =============================================================================
+section .lio_area follows=.basic_area align=1 vstart=0x0000
+lio_area_start:
+%include "lio_common.asm"
+%include "lio_core.asm"
+%include "lio_circle_paint.asm"
+%include "lio_bitblt.asm"
+
+%if ($ - $$) > LIO_AREA_SIZE
+        %error "lio_area section exceeded 0x7000 bytes (28 KB)!"
+%endif
+        times   (LIO_AREA_SIZE - ($ - $$)) db 0xFF
+
+; =============================================================================
+; SECTION 1c: 0xF0000 - 0xF7FFF (32 KB, CS = 0xF000) — PRNG Noise Table & Tail
+; =============================================================================
+section .basic_tail follows=.lio_area align=1 vstart=0x0000
+f000_noise_table:
+%assign _prng 0x51423938
+%rep F000_NOISE_TABLE_SIZE
+        %assign _prng (_prng ^ ((_prng << 13) & 0xFFFFFFFF))
+        %assign _prng (_prng ^ (_prng >> 17))
+        %assign _prng (_prng ^ ((_prng << 5) & 0xFFFFFFFF))
+        db      (_prng & 0xFF)
+%endrep
+f000_noise_table_end:
+
+%if (f000_noise_table_end - f000_noise_table) != F000_NOISE_TABLE_SIZE
+        %error "f000_noise_table size mismatch: expected 0x1000 (4096) bytes"
+%endif
+
+; Keep F400:0000 (+0x4000) and F520:018E (+0x538E) unused (0xFF)
+%if ($ - $$) > BASIC_TAIL_SIZE
+        %error "basic_tail section exceeded 0x8000 bytes (32 KB)!"
+%endif
+        times   (BASIC_TAIL_SIZE - ($ - $$)) db 0xFF
+
+; =============================================================================
 ; SECTION 2: 0xF8000 - 0xFD7FF (22 KB, CS = 0xF800)
 ; =============================================================================
-section .bios_f800 follows=.basic_area align=1 vstart=0x0000
+section .bios_f800 follows=.basic_tail align=1 vstart=0x0000
 bios_f800_start:
 %include "irq_handlers.asm"
 %include "int1b_disk.asm"
@@ -136,33 +186,46 @@ bios_f800_start:
 ; Read by N88BASIC.EXE LIO loader at startup:
 ;   +0x00 (u16): Vector count (low byte AL = 17 = 0x11)
 ;   +0x02 (u16): Reserved (0x0000)
-;   +0x04..0x47: 17 entries of (INT number:u16, handler offset in F990h:u16)
-;   +0x48..    : Phase 1 safe IRET stub (returns AH=00h OK)
+;   +0x04..0x47: 17 entries of (INT number:u16, trampoline offset in F990h:u16)
+;   +0x48..0x9C: 17 x 5-byte `JMP FAR SEG_LIO:lio_xxx` trampolines (85 bytes)
 lio_table_header:
-        dw      17                      ; +0x00: 17 LIO vectors (INT A0h..AFh, INT CEh)
-        dw      0x0000                  ; +0x02: Reserved
-        dw      0x00A0, lio_stub_off    ; INT A0h: GINIT
-        dw      0x00A1, lio_stub_off    ; INT A1h: GSCREEN
-        dw      0x00A2, lio_stub_off    ; INT A2h: GVIEW
-        dw      0x00A3, lio_stub_off    ; INT A3h: GCOLOR1
-        dw      0x00A4, lio_stub_off    ; INT A4h: GCOLOR2
-        dw      0x00A5, lio_stub_off    ; INT A5h: GCLS
-        dw      0x00A6, lio_stub_off    ; INT A6h: GPSET
-        dw      0x00A7, lio_stub_off    ; INT A7h: GLINE
-        dw      0x00A8, lio_stub_off    ; INT A8h: GCIRCLE
-        dw      0x00A9, lio_stub_off    ; INT A9h: GPAINT1
-        dw      0x00AA, lio_stub_off    ; INT AAh: GPAINT2
-        dw      0x00AB, lio_stub_off    ; INT ABh: GGET
-        dw      0x00AC, lio_stub_off    ; INT ACh: GPUT1
-        dw      0x00AD, lio_stub_off    ; INT ADh: GPUT2
-        dw      0x00AE, lio_stub_off    ; INT AEh: GROLL
-        dw      0x00AF, lio_stub_off    ; INT AFh: GPOINT2
-        dw      0x00CE, lio_stub_off    ; INT CEh: GCOPY
+        dw      17                              ; +0x00: 17 LIO vectors (INT A0h..AFh, INT CEh)
+        dw      0x0000                          ; +0x02: Reserved
+        dw      0x00A0, (lio_tramp_a0 - lio_table_header) ; INT A0h: GINIT
+        dw      0x00A1, (lio_tramp_a1 - lio_table_header) ; INT A1h: GSCREEN
+        dw      0x00A2, (lio_tramp_a2 - lio_table_header) ; INT A2h: GVIEW
+        dw      0x00A3, (lio_tramp_a3 - lio_table_header) ; INT A3h: GCOLOR1
+        dw      0x00A4, (lio_tramp_a4 - lio_table_header) ; INT A4h: GCOLOR2
+        dw      0x00A5, (lio_tramp_a5 - lio_table_header) ; INT A5h: GCLS
+        dw      0x00A6, (lio_tramp_a6 - lio_table_header) ; INT A6h: GPSET
+        dw      0x00A7, (lio_tramp_a7 - lio_table_header) ; INT A7h: GLINE
+        dw      0x00A8, (lio_tramp_a8 - lio_table_header) ; INT A8h: GCIRCLE
+        dw      0x00A9, (lio_tramp_a9 - lio_table_header) ; INT A9h: GPAINT1
+        dw      0x00AA, (lio_tramp_aa - lio_table_header) ; INT AAh: GPAINT2
+        dw      0x00AB, (lio_tramp_ab - lio_table_header) ; INT ABh: GGET
+        dw      0x00AC, (lio_tramp_ac - lio_table_header) ; INT ACh: GPUT1
+        dw      0x00AD, (lio_tramp_ad - lio_table_header) ; INT ADh: GPUT2
+        dw      0x00AE, (lio_tramp_ae - lio_table_header) ; INT AEh: GROLL
+        dw      0x00AF, (lio_tramp_af - lio_table_header) ; INT AFh: GPOINT2
+        dw      0x00CE, (lio_tramp_ce - lio_table_header) ; INT CEh: GCOPY
 
-lio_stub_off            equ     ($ - lio_table_header)
-lio_stub_iret:
-        xor     ax, ax                  ; Return AH=00h (OK), AL=00h
-        iret
+lio_tramp_a0:   jmp     SEG_LIO:lio_ginit
+lio_tramp_a1:   jmp     SEG_LIO:lio_gscreen
+lio_tramp_a2:   jmp     SEG_LIO:lio_gview
+lio_tramp_a3:   jmp     SEG_LIO:lio_gcolor1
+lio_tramp_a4:   jmp     SEG_LIO:lio_gcolor2
+lio_tramp_a5:   jmp     SEG_LIO:lio_gcls
+lio_tramp_a6:   jmp     SEG_LIO:lio_gpset
+lio_tramp_a7:   jmp     SEG_LIO:lio_gline
+lio_tramp_a8:   jmp     SEG_LIO:lio_gcircle
+lio_tramp_a9:   jmp     SEG_LIO:lio_gpaint1
+lio_tramp_aa:   jmp     SEG_LIO:lio_gpaint2
+lio_tramp_ab:   jmp     SEG_LIO:lio_gget
+lio_tramp_ac:   jmp     SEG_LIO:lio_gput1
+lio_tramp_ad:   jmp     SEG_LIO:lio_gput2
+lio_tramp_ae:   jmp     SEG_LIO:lio_groll
+lio_tramp_af:   jmp     SEG_LIO:lio_gpoint2
+lio_tramp_ce:   jmp     SEG_LIO:lio_gcopy
 
 ; BIOS INT handlers in the region after LIO (F800:194B..57FF)
 %include "int18_crt_kbd.asm"

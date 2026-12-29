@@ -118,39 +118,11 @@ copyright_placeholder_end:
 %endif
 
 ; -----------------------------------------------------------------------------
-; Pad to E800:8000 (F000:0000, physical 0xF0000) with 0xFF
+; Pad remainder of 4 KB BASIC head (E800:0E12..0FFF) with 0xFF.
+; E900:0000..6FFF (28 KB) holds the Graphics LIO section (.lio_area), and
+; F000:0000..7FFF (32 KB) holds the PRNG noise table & reserved 0xFF tail.
 ; -----------------------------------------------------------------------------
-%if ($ - $$) > OFF_F000_NOISE_TABLE
-        %error "basic_stub.asm exceeded OFF_F000_NOISE_TABLE (0x8000)!"
+%if ($ - $$) > BASIC_HEAD_SIZE
+        %error "basic_stub.asm exceeded BASIC_HEAD_SIZE (0x1000)!"
 %endif
-        times   (OFF_F000_NOISE_TABLE - ($ - $$)) db 0xFF
-
-; -----------------------------------------------------------------------------
-; F000:0000..0FFF (4 KB): Clean-room deterministic xorshift32 PRNG data table
-; -----------------------------------------------------------------------------
-; Pure non-executable entropy table (seed 0x51423938 = "QB98") providing
-; well-distributed 0x00..0xFF bytes for legacy software that samples ROM bytes
-; at F000:0000..0FFF as a pseudo-random / noise generator.
-; -----------------------------------------------------------------------------
-f000_noise_table:
-%assign _prng 0x51423938
-%rep F000_NOISE_TABLE_SIZE
-        %assign _prng (_prng ^ ((_prng << 13) & 0xFFFFFFFF))
-        %assign _prng (_prng ^ (_prng >> 17))
-        %assign _prng (_prng ^ ((_prng << 5) & 0xFFFFFFFF))
-        db      (_prng & 0xFF)
-%endrep
-f000_noise_table_end:
-
-%if (f000_noise_table_end - f000_noise_table) != F000_NOISE_TABLE_SIZE
-        %error "f000_noise_table size mismatch: expected 0x1000 (4096) bytes"
-%endif
-
-; -----------------------------------------------------------------------------
-; Pad remainder of 64 KB BASIC area (0xF1000-0xF7FFF) with 0xFF
-; Keeps F400:0000 (+0xC000) and F520:018E (+0xD38E) unused.
-; -----------------------------------------------------------------------------
-%if ($ - $$) > BASIC_AREA_SIZE
-        %error "basic_area exceeded 0x10000 (64 KB)!"
-%endif
-        times   (BASIC_AREA_SIZE - ($ - $$)) db 0xFF
+        times   (BASIC_HEAD_SIZE - ($ - $$)) db 0xFF
