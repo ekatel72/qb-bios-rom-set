@@ -72,6 +72,7 @@ def run_tests() -> None:
             "4096",
         ],
         [sys.executable, "tests/test_boot_msdos.py"],
+        [sys.executable, "tests/test_n88basic.py"],
     ]
     for cmd in test_cmds:
         _run(cmd)

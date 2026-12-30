@@ -360,7 +360,8 @@ def verify_n88basic_and_int_d2(
         )
         emu.mem.write_phys(data_phys + cb_off, cb_code)
         emu.mem.write_phys(data_phys + cb_flag_off, b"\x00\x00")
-        _call_int_d2(emu, code_seg=code_seg, ax=0x1D01, bx=cb_off, es=data_seg)
+        # PC-98 Sound BIOS AH=1Dh ABI: AL = channel (0..5), DX = 0x8000 | threshold, ES:BX = far callback
+        _call_int_d2(emu, code_seg=code_seg, ax=0x1D00, bx=cb_off, dx=0x8000, es=data_seg)
 
         # 2-byte (note, duration) stream: O4 C, E, G, rest (each 3 ticks) + SSG O3 C, G (each 6 ticks)
         track0 = bytes([0x84, 240, 0x82, 6, 0x24, 3, 0x28, 3, 0x2B, 3, 0x80, 3])

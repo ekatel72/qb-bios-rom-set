@@ -82,11 +82,14 @@ WA_IRQ_VEC              equ     0x00C5  ; byte: 0x0B, 0x12, 0x14, or 0x15
 WA_PIC_BIT              equ     0x00C6  ; byte: IMR mask bit for detected IRQ
 WA_PIC_SLAVE            equ     0x00C7  ; byte: 0 = master PIC, 1 = slave PIC
 WA_LFO_MASK             equ     0x00C8  ; byte: bits 0..5 = LFO enabled flags
-WA_END_CB_EN            equ     0x00C9  ; byte: 1 = call end callback when done
-WA_END_CB_OFF           equ     0x00CA  ; word: end callback offset
-WA_END_CB_SEG           equ     0x00CC  ; word: end callback segment
 WA_IRQ_COUNT            equ     0x00CE  ; word: handled OPN timer IRQ counter
 WA_TIMER_B_VAL          equ     0x00D0  ; byte: OPN reg 0x26 reload value
+WA_CB_PEND              equ     0x00D1  ; byte: bits 0..5 = pending AH=1Dh callbacks
+WA_CH_CB_BASE           equ     0x00D2  ; 6 * 6 bytes (0x00D2..0x00F5): per-ch AH=1Dh
+CH_CB_OFF               equ     0       ; word: far callback offset
+CH_CB_SEG               equ     2       ; word: far callback segment
+CH_CB_CTRL              equ     4       ; word: bit15=enable, bits14..0=threshold
+CH_CB_STRIDE            equ     6
 
 ; --- Work Area (0x100..0x2FF) ---
 WA_REG_SHADOW           equ     0x0100  ; 256 bytes: OPN register shadow cache
@@ -656,16 +659,33 @@ fn_lfo_off:
         ret
 
 ; =============================================================================
-; AH = 0x1D: PROC ON END — Configure End-Of-Playback Far Callback
-; Input: AL = enable (0 = disable, nonzero = enable), ES:BX = far callback
+; AH = 0x1D: PROC ON END — Configure Per-Channel Buffer-Threshold Far Callback
+; Input: AL = channel (0..5), DX = bit15 enable | bits14..0 threshold bytes,
+;        ES:BX = far callback (invoked via CALL FAR when CH_BUF_REM <= threshold)
 ; =============================================================================
 fn_proc_on_end:
         mov     al, [bp + STK_AX]
-        mov     [WA_END_CB_EN], al
+        cmp     al, 6
+        jae     .ret
+        mov     cl, al
+        mov     bl, CH_CB_STRIDE
+        mul     bl                      ; AX = ch * 6
+        mov     si, WA_CH_CB_BASE
+        add     si, ax
+
         mov     ax, [bp + STK_BX]
-        mov     [WA_END_CB_OFF], ax
+        mov     [si + CH_CB_OFF], ax
         mov     ax, [bp + STK_ES]
-        mov     [WA_END_CB_SEG], ax
+        mov     [si + CH_CB_SEG], ax
+        mov     ax, [bp + STK_DX]
+        mov     [si + CH_CB_CTRL], ax
+
+        ; Clear any stale pending flag for this channel
+        mov     al, 1
+        shl     al, cl
+        not     al
+        and     [WA_CB_PEND], al
+.ret:
         ret
 
 ; =============================================================================
@@ -709,11 +729,12 @@ opn_irq_handler:
         cmp     byte [WA_PLAYING], 0
         je      .send_eoi
 
+        mov     byte [WA_CB_PEND], 0
         call    tick_all_channels
 
         ; Check if all tracks have finished
         cmp     byte [WA_ACTIVE_MASK], 0
-        jne     .send_eoi
+        jne     .eoi_and_cb
 
         mov     byte [WA_PLAYING], 0
         mov     al, 0x27
@@ -721,14 +742,39 @@ opn_irq_handler:
         call    opn_write_reg
         call    mask_opn_irq
 
-        ; Send EOI before optional user callback
+.eoi_and_cb:
+        ; Send EOI before optional user callbacks (callbacks may STI)
         call    send_pic_eoi
 
-        cmp     byte [WA_END_CB_EN], 0
-        je      .irq_done
-        cmp     word [WA_END_CB_SEG], 0
-        je      .irq_done
-        call    far [WA_END_CB_OFF]
+        mov     al, [WA_CB_PEND]
+        or      al, al
+        jz      .irq_done
+        mov     byte [WA_CB_PEND], 0
+
+        xor     cx, cx                  ; CL = channel 0..5
+        mov     si, WA_CH_CB_BASE
+.cb_loop:
+        shr     al, 1
+        jnc     .cb_next
+        cmp     word [si + CH_CB_SEG], 0
+        je      .cb_next
+        push    ax
+        push    cx
+        push    si
+        push    ds
+        push    es
+        call    far [si + CH_CB_OFF]
+        cli
+        pop     es
+        pop     ds
+        pop     si
+        pop     cx
+        pop     ax
+.cb_next:
+        add     si, CH_CB_STRIDE
+        inc     cx
+        cmp     cx, 6
+        jb      .cb_loop
         jmp     .irq_done
 
 .send_eoi:
@@ -891,6 +937,7 @@ tick_all_channels:
         xor     al, al
 .store_gate:
         mov     [di + CH_GATE_CNT], al
+        call    check_ch_callback
         jmp     .next_ch
 
 .ev_rest:
@@ -917,6 +964,7 @@ tick_all_channels:
         call    channel_note_off
         pop     di
         pop     cx
+        call    check_ch_callback
         jmp     .next_ch
 
 .ev_write_reg:
@@ -1049,6 +1097,7 @@ tick_all_channels:
         call    channel_note_off
         pop     di
         pop     cx
+        call    check_ch_callback
 
 .next_ch:
         add     di, CH_STRIDE
@@ -1056,6 +1105,35 @@ tick_all_channels:
         cmp     cx, 6
         jb      .ch_loop
         pop     bp
+        ret
+
+; =============================================================================
+; Helper: Check Per-Channel AH=1Dh Callback Threshold (CL = ch 0..5, DI = block)
+; =============================================================================
+check_ch_callback:
+        push    ax
+        push    bx
+        push    si
+        mov     al, cl
+        mov     bl, CH_CB_STRIDE
+        mul     bl
+        mov     si, WA_CH_CB_BASE
+        add     si, ax
+        mov     ax, [si + CH_CB_CTRL]
+        test    ah, 0x80                ; Bit 15 = callback enabled?
+        jz      .done
+        cmp     word [si + CH_CB_SEG], 0
+        je      .done
+        and     ah, 0x7F                ; AX = byte threshold
+        cmp     [di + CH_BUF_REM], ax
+        ja      .done
+        mov     al, 1
+        shl     al, cl
+        or      [WA_CB_PEND], al
+.done:
+        pop     si
+        pop     bx
+        pop     ax
         ret
 
 ; =============================================================================
