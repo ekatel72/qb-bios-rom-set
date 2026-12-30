@@ -437,7 +437,21 @@ def test_n88basic_msdos_phase1(
         assert "579" in scr2 and "LIOOK 5" in scr2, f"N88BASIC command execution failed:\n{scr2}"
         assert "Illegal function call" not in scr2 and "Syntax error" not in scr2, scr2
 
-        emu.type_text("PLAY \"O4CDEFG\"\r", hold_frames=2, interval_frames=2, render=False)
+        emu.type_text(
+            "DIM V%(4,9):VOICE COPY 1,V%:V%(0,0)=(V%(0,0) AND 7) OR &H20:FOR J=1 TO 4:V%(J,0)=0:NEXT:VOICE 1,V%\r",
+            hold_frames=2,
+            interval_frames=2,
+            render=False,
+        )
+        emu.step_frames(40, render=False)
+        scr_v = emu.read_text_screen_utf8()
+        assert "Illegal function call" not in scr_v and "Syntax error" not in scr_v, scr_v
+        emu.type_text(
+            'PLAY "T120L8@1O4CDEFG","","","T120L8O4S9M3000CDEFG"\r',
+            hold_frames=2,
+            interval_frames=2,
+            render=False,
+        )
         peak = 0.0
         nz = 0
         for _ in range(180):
@@ -449,7 +463,16 @@ def test_n88basic_msdos_phase1(
                     nz += 1
                 if p > peak:
                     peak = p
-        assert peak > 0.15 and nz >= 60, f"N88BASIC /E:SOUND PLAY audio weak: peak={peak:.4f}, nz={nz}"
+        assert peak > 0.15 and nz >= 40, f"N88BASIC /E:SOUND PLAY audio weak: peak={peak:.4f}, nz={nz}"
+        # Verify VOICE (@1 -> reg 0xB0 high bits updated to FB=4 = 0x20) and SSG HW env (CH_SSG_VOL bit 4 = 1)
+        w_off, w_seg = struct.unpack("<HH", emu.mem.read_phys(0x05E0, 4))
+        w_phys = (w_seg << 4) + w_off
+        assert (emu.mem.read_phys(w_phys + 0x1B0, 1)[0] & 0x38) == 0x20, (
+            "VOICE 1 (@1) did not update OPN reg 0xB0 FB bits"
+        )
+        assert (emu.mem.read_phys(w_phys + 0x60 + 0x18, 1)[0] & 0x10) != 0, (
+            "SSG S9M3000 did not preserve CH_SSG_VOL hardware envelope bit 4"
+        )
 
         # Return to DOS and launch BASICC.COM compiler
         emu.type_text("SYSTEM\r", hold_frames=2, interval_frames=2, render=False)

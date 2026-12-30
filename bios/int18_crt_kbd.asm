@@ -27,16 +27,19 @@
 ;     AH=17h : BEEP ON  (port 0x37 <- 0x06)
 ;     AH=18h : BEEP OFF (port 0x37 <- 0x07)
 ;     AH=1Ah : Define CG-RAM gaiji glyph (BX:CX buffer -> DX via 0xA1-0xA9)
+;     AH=1Bh : Set KCG access mode (AL=00h code access, AL=01h dot access)
 ;   Graphics (Slave uPD7220 GDC / Palettes):
 ;     AH=40h : Graphics display ON  (Slave GDC START 0x0D)
 ;     AH=41h : Graphics display OFF (Slave GDC STOP  0x0C)
 ;     AH=42h : Set graphics display area/mode (CH)
 ;     AH=43h : Set digital 8-color palette (DS:BX -> 0xA8..0xAE)
-;     AH=44h : Set border color (CH -> port 0x6C)
+;     AH=44h : Set border color (UCWTBL GBBCC at [DS:BX+01h] -> port 0x6C)
+;     AH=45h : Write graphic dot pattern (CH, DS:BX UCWTBL, ES:[GBWDPA])
+;     AH=46h : Read graphic dot pattern (CH, DS:BX UCWTBL, ES:[GBRBUF1..3])
 ;     AH=47h : Draw dot / line / rectangle / arc (CH, DS:BX -> UCWTBL via Slave GDC)
 ;     AH=48h : Draw circle / arc (CH, DS:BX -> UCWTBL via Slave GDC)
 ;     AH=49h : Draw graphic character (CH, DS:BX -> UCWTBL via Slave GDC)
-;     AH=45h-46h, 4Ah: Safe graphics compatibility stubs
+;     AH=4Ah : Set GDC drawing timing mode (CH=06h flash / 16h flashless)
 ;
 ; Strictly preserves all non-return caller registers (DS, ES, SI, DI, BP, BX,
 ; CX, DX, and unaltered halves of AX).
@@ -120,6 +123,8 @@ int18_handler:
         je      i18_beep_off
         cmp     al, 0x1A
         je      i18_cg_write
+        cmp     al, 0x1B
+        je      i18_cg_set_mode
 
         ; --- Graphics functions (40h..4Ah) ---
         cmp     al, 0x40
@@ -132,12 +137,18 @@ int18_handler:
         je      i18_gr_set_pal
         cmp     al, 0x44
         je      i18_gr_set_border
+        cmp     al, 0x45
+        je      i18_gr_write_pat
+        cmp     al, 0x46
+        je      i18_gr_read_pat
         cmp     al, 0x47
         je      i18_gr_draw_vec
         cmp     al, 0x48
         je      i18_gr_draw_vec
         cmp     al, 0x49
         je      i18_gr_draw_gchr
+        cmp     al, 0x4A
+        je      i18_gr_set_timing
 
 int18_done:
         pop     ax
@@ -625,6 +636,8 @@ i18_cg_read:
         out     0xA1, al                ; High = 0x00 (ANK)
         mov     al, dl
         out     0xA3, al                ; ANK code -> port 0xA3
+        mov     al, 0x07                ; Select 8x16 ANK (Mode FF1 bit 3 = 1)
+        out     0x68, al
 
         xor     cl, cl                  ; Line 0..15
 .ank16_loop:
@@ -635,6 +648,12 @@ i18_cg_read:
         inc     cl
         cmp     cl, 16
         jb      .ank16_loop
+        mov     al, 0x06                ; Restore ANK height from CRT mode
+        test    byte [WA_PRXCRT], 0x40
+        jz      .ank16_restore_ok
+        mov     al, 0x07
+.ank16_restore_ok:
+        out     0x68, al
         jmp     short .cg_read_done
 
 .read_kanji:
@@ -716,6 +735,25 @@ i18_cg_write:
         jz      .cg_write_kac_ok
         mov     al, 0x0B
 .cg_write_kac_ok:
+        out     0x68, al
+        jmp     int18_done
+
+; AH=1Bh: Set KCG access mode (AL=00h code access, AL=01h dot access)
+i18_cg_set_mode:
+        mov     al, [bp + I18_AX]       ; Caller AL
+        cmp     al, 0x00
+        je      .kac_code
+        cmp     al, 0x01
+        je      .kac_dot
+        jmp     int18_done              ; Ignore unsupported values safely
+.kac_code:
+        and     byte [0x053C], 0xF7     ; MEMB_CRT_STS_FLAG bit 3 = 0 (code)
+        mov     al, 0x0A                ; Mode FF1 bit 5 = 0 (KAC code access)
+        out     0x68, al
+        jmp     int18_done
+.kac_dot:
+        or      byte [0x053C], 0x08     ; MEMB_CRT_STS_FLAG bit 3 = 1 (dot)
+        mov     al, 0x0B                ; Mode FF1 bit 5 = 1 (KAC dot access)
         out     0x68, al
         jmp     int18_done
 
@@ -902,11 +940,384 @@ i18_gr_set_pal:
         out     0xAE, al
         jmp     int18_done
 
-; AH=44h: Set border color (CH -> port 0x6C)
+; AH=44h: Set border color from UCWTBL GBBCC ([DS:BX + 01h] -> port 0x6C)
 i18_gr_set_border:
-        mov     al, [bp + I18_CX + 1]
+        mov     es, [bp + I18_DS]       ; Caller DS
+        mov     si, [bp + I18_BX]       ; Caller BX (UCWTBL)
+        mov     al, [es:si + 0x01]      ; GBBCC
         out     0x6C, al
         jmp     int18_done
+
+; AH=4Ah: Set Slave GDC drawing timing mode
+; Input : CH = 06h (flash drawing) / 16h (flashless drawing); bit 4 = F bit
+i18_gr_set_timing:
+        mov     al, [bp + I18_CX + 1]   ; Caller CH
+        and     al, 0x10                ; Bit 4: 0=flash, 1=flashless
+        and     byte [WA_PRXDUPD], 0xEF
+        or      [WA_PRXDUPD], al
+        or      al, 0x06                ; Slave GDC SYNC P0: graphics + refresh + F
+        mov     bl, al
+        mov     bh, 0x0E                ; SYNC (display OFF)
+        test    byte [WA_PRXCRT], 0x80
+        jz      .timing_sync
+        mov     bh, 0x0F                ; SYNC (display ON)
+.timing_sync:
+        call    i18_gdc_s_wait
+        mov     al, bh
+        out     0xA2, al
+        mov     al, bl
+        out     0xA0, al
+        call    i18_gdc_s_wait
+        jmp     int18_done
+
+; Plane segment lookup table for AH=45h / AH=46h (B, R, G, E)
+i18_plane_segs:
+        dw      0xA800, 0xB000, 0xB800, 0xE000
+
+; AH=45h: Write graphic dot pattern from ES:[GBWDPA] to G-VRAM
+; Input : CH    = screen/plane spec (same as AH=47h/48h/49h)
+;         DS:BX = UCWTBL (+00h GBON_PTN, +02h GBDOTU, +08h GBSX1, +0Ah GBSY1,
+;                         +0Ch GBLNG1, +0Eh GBWDPA)
+;         ES    = segment of source pattern buffer (MSB-first packed bitstream)
+i18_gr_write_pat:
+        xor     al, al
+        out     0x7C, al                ; Disable GRCG before direct VRAM access
+        call    i18_gdc_s_wait_draw
+
+        mov     es, [bp + I18_DS]       ; Caller DS (UCWTBL)
+        mov     si, [bp + I18_BX]       ; Caller BX
+
+        mov     cx, [es:si + 0x0C]      ; GBLNG1 = horizontal dot count
+        or      cx, cx
+        jz      .wp_done
+
+        mov     dx, [es:si + 0x08]      ; GBSX1
+        cmp     dx, 640
+        jae     .wp_done
+        mov     ax, 640
+        sub     ax, dx                  ; Max remaining dots on row
+        cmp     cx, ax
+        jbe     .wp_cnt_ok
+        mov     cx, ax
+.wp_cnt_ok:
+        mov     ax, [es:si + 0x0A]      ; GBSY1
+        test    byte [bp + I18_CX + 1], 0x40
+        jz      .wp_y_ok
+        add     ax, 200
+.wp_y_ok:
+        cmp     ax, 400
+        jae     .wp_done
+        mov     bx, 80
+        push    dx
+        mul     bx                      ; AX = y * 80
+        pop     dx
+        mov     di, ax                  ; DI = row byte offset
+
+        mov     al, [bp + I18_CX + 1]   ; Caller CH
+        mov     bl, al
+        and     bl, 0x30
+        cmp     bl, 0x30
+        je      .wp_multi_or_p3
+
+        ; Single plane 0/1/2 (B/R/G)
+        shr     bl, 1
+        shr     bl, 1
+        shr     bl, 1                   ; BL = plane_idx * 2 (0, 2, 4)
+        xor     bh, bh
+        mov     ax, [cs:i18_plane_segs + bx]
+        mov     bh, [es:si + 0x02]      ; GBDOTU
+        and     bh, 0x03
+        and     byte [WA_PRXDUPD], 0xFC
+        or      [WA_PRXDUPD], bh
+        call    i18_pat_write_plane
+        jmp     short .wp_done
+
+.wp_multi_or_p3:
+        test    al, 0x01
+        jz      .wp_multi_3p
+        test    al, 0x08
+        jnz     .wp_multi_4p
+
+        ; Single Plane 3 (E = 0xE000)
+        mov     ax, 0xE000
+        mov     bh, [es:si + 0x02]      ; GBDOTU
+        and     bh, 0x03
+        and     byte [WA_PRXDUPD], 0xFC
+        or      [WA_PRXDUPD], bh
+        call    i18_pat_write_plane
+        jmp     short .wp_done
+
+.wp_multi_3p:
+        mov     ah, 3
+        jmp     short .wp_multi_go
+.wp_multi_4p:
+        mov     ah, 4
+.wp_multi_go:
+        mov     bl, [es:si + 0x00]      ; GBON_PTN
+        xor     bp, bp                  ; BP = plane index * 2 (0, 2, 4, 6)
+.wp_plane_loop:
+        mov     bh, 2                   ; Reset (0)
+        shr     bl, 1
+        jnc     .wp_m_ok
+        mov     bh, 3                   ; Set (1)
+.wp_m_ok:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    di
+        push    bp
+        mov     ax, [cs:i18_plane_segs + bp]
+        mov     bp, sp
+        add     bp, 12                  ; Restore original BP frame pointer!
+        call    i18_pat_write_plane
+        pop     bp
+        pop     di
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        add     bp, 2
+        dec     ah
+        jnz     .wp_plane_loop
+        ; Restore BP frame pointer from SP (Wait: BP was clobbered by loop!)
+        mov     bp, sp
+        ; Multi-plane completion: align WA_PRXDUPD low 2 bits to Set(3)
+        and     byte [WA_PRXDUPD], 0xFC
+        or      byte [WA_PRXDUPD], 0x03
+
+.wp_done:
+        jmp     int18_done
+
+; Helper: Write CX horizontal pattern dots to one G-VRAM plane
+; Input : AX    = G-VRAM plane segment (A800/B000/B800/E000)
+;         BH    = WDAT mode (0=Replace, 1=XOR, 2=Reset, 3=Set)
+;         CX    = clamped dot count (>= 1)
+;         DX    = GBSX1 (0..639)
+;         DI    = y * 80
+;         ES:SI = UCWTBL (source buffer offset at [es:si + 0x0E])
+;         BP    = INT 18h frame pointer (caller ES at [bp + I18_ES])
+; Preserves: DS, ES, SI, BP
+i18_pat_write_plane:
+        push    ds
+        push    es
+        push    si
+
+        mov     si, [es:si + 0x0E]      ; GBWDPA offset in caller ES
+        mov     es, ax                  ; ES = G-VRAM plane segment
+        mov     ds, [ss:bp + I18_ES]    ; DS = caller ES (source pattern seg)
+
+        ; Compute starting G-VRAM byte DI = y*80 + (DX >> 3) and bit mask AH = 0x80 >> (DX & 7)
+        mov     ax, dx
+        shr     ax, 1
+        shr     ax, 1
+        shr     ax, 1
+        add     di, ax
+        push    cx
+        mov     cl, dl
+        and     cl, 0x07
+        mov     ah, 0x80
+        shr     ah, cl                  ; AH = destination bit mask
+        pop     cx
+
+        mov     dh, 0                   ; DH = remaining bits in current source byte BL
+.wp_dot_loop:
+        or      dh, dh
+        jnz     .wp_have_bits
+        lodsb                           ; AL = [DS:SI++]
+        mov     bl, al
+        mov     dh, 8
+.wp_have_bits:
+        dec     dh
+        shl     bl, 1                   ; CF = next pattern bit (MSB-first)
+        jnc     .wp_bit_zero
+
+        ; Pattern bit == 1
+        cmp     bh, 0x01
+        je      .wp_do_xor
+        cmp     bh, 0x02
+        je      .wp_do_clr
+        ; Mode 0 (Replace) or Mode 3 (Set): set bit
+        or      [es:di], ah
+        jmp     short .wp_next_dot
+.wp_do_xor:
+        xor     [es:di], ah
+        jmp     short .wp_next_dot
+.wp_do_clr:
+        mov     al, ah
+        not     al
+        and     [es:di], al
+        jmp     short .wp_next_dot
+
+.wp_bit_zero:
+        ; Pattern bit == 0: only Mode 0 (Replace) clears bit; XOR/Reset/Set keep pixel
+        or      bh, bh
+        jnz     .wp_next_dot
+        mov     al, ah
+        not     al
+        and     [es:di], al
+
+.wp_next_dot:
+        ror     ah, 1
+        jnc     .wp_same_byte
+        inc     di
+.wp_same_byte:
+        loop    .wp_dot_loop
+
+        pop     si
+        pop     es
+        pop     ds
+        ret
+
+; AH=46h: Read graphic dot pattern from G-VRAM into ES:[GBRBUF1..3]
+; Input : CH    = screen/plane spec (same as AH=45h/47h)
+;         DS:BX = UCWTBL (+08h GBSX1, +0Ah GBSY1, +0Ch GBLNG1,
+;                         +10h GBRBUF1, +12h GBRBUF2, +14h GBRBUF3)
+;         ES    = segment of destination read buffer(s)
+i18_gr_read_pat:
+        xor     al, al
+        out     0x7C, al                ; Disable GRCG before direct VRAM read
+        call    i18_gdc_s_wait_draw
+
+        mov     es, [bp + I18_DS]       ; Caller DS (UCWTBL)
+        mov     si, [bp + I18_BX]       ; Caller BX
+
+        mov     cx, [es:si + 0x0C]      ; GBLNG1 = horizontal dot count
+        or      cx, cx
+        jz      .rp_done
+
+        mov     ax, [es:si + 0x0A]      ; GBSY1
+        test    byte [bp + I18_CX + 1], 0x40
+        jz      .rp_y_ok
+        add     ax, 200
+.rp_y_ok:
+        cmp     ax, 400
+        jae     .rp_done
+        mov     bx, 80
+        mul     bx
+        mov     bx, ax                  ; BX = y * 80
+        mov     dx, [es:si + 0x08]      ; DX = GBSX1
+
+        mov     al, [bp + I18_CX + 1]   ; Caller CH
+        mov     ah, al
+        and     ah, 0x30
+        cmp     ah, 0x30
+        je      .rp_multi_or_p3
+
+        ; Single plane 0/1/2 -> ES:[GBRBUF1]
+        shr     ah, 1
+        shr     ah, 1
+        shr     ah, 1                   ; AH = plane_idx * 2 (0, 2, 4)
+        push    bx
+        xor     bx, bx
+        mov     bl, ah
+        mov     ax, [cs:i18_plane_segs + bx]
+        pop     bx
+        mov     di, [es:si + 0x10]      ; GBRBUF1
+        call    i18_pat_read_plane
+        jmp     short .rp_done
+
+.rp_multi_or_p3:
+        test    al, 0x01
+        jz      .rp_multi_3p
+        test    al, 0x08
+        jnz     .rp_multi_3p            ; UCWTBL only has GBRBUF1..3 (+10h..+14h)
+
+        ; Single Plane 3 (E = 0xE000) -> ES:[GBRBUF1]
+        mov     ax, 0xE000
+        mov     di, [es:si + 0x10]      ; GBRBUF1
+        call    i18_pat_read_plane
+        jmp     short .rp_done
+
+.rp_multi_3p:
+        ; Multi-plane: B -> GBRBUF1, R -> GBRBUF2, G -> GBRBUF3
+        mov     ax, 0xA800
+        mov     di, [es:si + 0x10]      ; GBRBUF1
+        call    i18_pat_read_plane
+        mov     ax, 0xB000
+        mov     di, [es:si + 0x12]      ; GBRBUF2
+        call    i18_pat_read_plane
+        mov     ax, 0xB800
+        mov     di, [es:si + 0x14]      ; GBRBUF3
+        call    i18_pat_read_plane
+
+.rp_done:
+        jmp     int18_done
+
+; Helper: Read CX horizontal dots from one G-VRAM plane into caller ES:DI
+; Input : AX = G-VRAM plane segment
+;         BX = y * 80
+;         CX = dot count (>= 1)
+;         DX = start X (GBSX1)
+;         DI = destination offset in caller ES
+;         BP = INT 18h frame pointer (caller ES at [bp + I18_ES])
+; Preserves: BX, CX, DX, SI, DS, ES, BP
+i18_pat_read_plane:
+        push    ds
+        push    es
+        push    bx
+        push    cx
+        push    dx
+        push    si
+
+        mov     ds, ax                  ; DS = G-VRAM plane segment
+        mov     es, [ss:bp + I18_ES]    ; ES = caller ES (dest buffer)
+
+        ; Starting source byte SI = y*80 + (DX >> 3), bit mask AH = 0x80 >> (DX & 7)
+        mov     si, dx
+        shr     si, 1
+        shr     si, 1
+        shr     si, 1
+        add     si, bx
+        push    cx
+        mov     cl, dl
+        and     cl, 0x07
+        mov     ah, 0x80
+        shr     ah, cl
+        pop     cx
+
+        xor     bl, bl                  ; BL = packed output byte accumulator
+        xor     bh, bh                  ; BH = bits accumulated in BL (0..7)
+.rp_dot_loop:
+        shl     bl, 1
+        cmp     dx, 640
+        jae     .rp_oob
+        test    [ds:si], ah
+        jz      .rp_bit_ok
+        or      bl, 0x01
+.rp_bit_ok:
+        ror     ah, 1
+        jnc     .rp_oob
+        inc     si
+.rp_oob:
+        inc     dx
+        inc     bh
+        cmp     bh, 8
+        jb      .rp_next
+        mov     al, bl
+        stosb
+        xor     bl, bl
+        xor     bh, bh
+.rp_next:
+        loop    .rp_dot_loop
+
+        ; Flush trailing partial byte (MSB-aligned, remaining low bits = 0)
+        or      bh, bh
+        jz      .rp_ret
+        mov     cl, 8
+        sub     cl, bh
+        shl     bl, cl
+        mov     al, bl
+        stosb
+
+.rp_ret:
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     es
+        pop     ds
+        ret
 
 ; AH=47h/48h: Draw dot / line / rectangle / arc via Slave uPD7220 GDC
 ; AH=49h    : Draw graphic character via Slave uPD7220 GDC (TEXTW + VECTW + TEXTE)
@@ -1022,6 +1433,19 @@ i18_gr_run_planes:
         pop     cx
         add     di, 0x4000              ; Next plane (4000 -> 8000 -> C000 -> 0000)
         loop    .gr_plane_loop
+
+        ; Align WA_PRXDUPD low 2 bits & Slave GDC WDAT mode to Set(3) after
+        ; multi-plane drawing, matching real PC-9801 BIOS behavior even when
+        ; the final plane used Reset(2).
+        mov     al, [WA_PRXDUPD]
+        and     al, 0x03
+        cmp     al, 0x03
+        je      .gr_exit
+        or      byte [WA_PRXDUPD], 0x03
+        call    i18_gdc_s_wait
+        mov     al, 0x23                ; WDAT Set(3)
+        out     0xA2, al
+        call    i18_gdc_s_wait
 
 .gr_exit:
         pop     ax                      ; Discard saved worker pointer

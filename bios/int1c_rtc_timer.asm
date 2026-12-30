@@ -168,17 +168,19 @@ rtc_send_cmd:
 
 ; -----------------------------------------------------------------------------
 ; AH=02h (One-Shot) / AH=03h (Continuous): Interval Timer Setup
-; Input : ES:BX = INT 07h callback address, CX = 10 ms tick count
+; Input : ES:BX = INT 07h callback address, CX = 10 ms tick count (0 = 65536)
 ; -----------------------------------------------------------------------------
 i1c_timer_oneshot:
         cli
         mov     word [WA_TIMER_RELOAD], 0x0000
+        mov     byte [WA_TIMER_FLAGS], 0x01 ; bit0=armed, bit1=one-shot, bit2=clear
         jmp     short i1c_timer_common
 
 i1c_timer_cont:
         cli
-        mov     ax, [bp + 4]            ; Caller CX
+        mov     ax, [bp + 4]            ; Caller CX (0 = 65536 ticks)
         mov     [WA_TIMER_RELOAD], ax
+        mov     byte [WA_TIMER_FLAGS], 0x03 ; bit0=armed, bit1=continuous, bit2=clear
 
 i1c_timer_common:
         ; Register ES:BX into INT 07h vector (0000:001C..001F)

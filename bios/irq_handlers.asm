@@ -26,36 +26,64 @@ int02_nmi:
 ; -----------------------------------------------------------------------------
 ; INT 08h (IRQ0): PIT Interval Timer
 ; -----------------------------------------------------------------------------
+; Decrements 16-bit [WA_TIMER_CNT] before zero-check so CX=0 counts 65,536 ticks.
+; Guards INT 07h callback against re-entrancy (WA_TIMER_FLAGS bit 2) when a
+; continuous callback enables interrupts and runs longer than one interval.
+; -----------------------------------------------------------------------------
 int08_irq0_pit:
         push    ax
         push    ds
         xor     ax, ax
         mov     ds, ax
 
-        mov     ax, [WA_TIMER_CNT]
-        or      ax, ax
+        test    byte [WA_TIMER_FLAGS], 0x01 ; Timer armed?
         jz      .eoi
-        dec     ax
-        mov     [WA_TIMER_CNT], ax
+
+        dec     word [WA_TIMER_CNT]     ; CX=0 -> 0xFFFF -> ... -> 0 (65536 ticks)
         jnz     .eoi
 
-        ; Mask IRQ0 unless continuous mode bit is set in WA_TIMER_MODE (058Ch),
-        ; reload if continuous, send Master EOI, then invoke INT 07h callback.
-        mov     ax, [WA_TIMER_RELOAD]
-        or      ax, ax
+        ; Countdown expired: reload if continuous (bit 1), else disarm & mask IRQ0
+        test    byte [WA_TIMER_FLAGS], 0x02
         jz      .oneshot_done
+        mov     ax, [WA_TIMER_RELOAD]
         mov     [WA_TIMER_CNT], ax
-        jmp     short .fire_cb
+        jmp     short .chk_reenter
 
 .oneshot_done:
+        and     byte [WA_TIMER_FLAGS], 0xFE ; Disarm one-shot timer
         in      al, 0x02
         or      al, 0x01                ; Mask IRQ0 after one-shot completes
         out     0x02, al
 
-.fire_cb:
+.chk_reenter:
+        ; Prevent nested INT 07h re-entrancy if previous callback is still running
+        test    byte [WA_TIMER_FLAGS], 0x04
+        jnz     .eoi
+
+        or      byte [WA_TIMER_FLAGS], 0x04 ; Mark callback active
         mov     al, 0x20                ; Master PIC EOI before user callback
         out     0x00, al
+
+        ; Preserve remaining caller registers across user INT 07h callback
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        push    bp
+        push    es
         int     0x07
+        cli
+        xor     ax, ax
+        mov     ds, ax
+        and     byte [WA_TIMER_FLAGS], 0xFB ; Clear callback-active guard bit
+        pop     es
+        pop     bp
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
         pop     ds
         pop     ax
         iret
@@ -84,8 +112,10 @@ int09_irq1_kbd:
         push    ax
         push    bx
         push    cx
+        push    dx
         push    si
         push    di
+        push    bp
         push    ds
         push    es
 
@@ -153,20 +183,73 @@ int09_irq1_kbd:
 .chk_copy:
         cmp     bl, 0x61
         jne     .translate_key
+        test    byte [WA_IRQ_GUARD], 0x01 ; Prevent nested COPY (INT 05h) re-entrancy
+        jnz     .eoi
+        or      byte [WA_IRQ_GUARD], 0x01
         mov     al, 0x20                ; Master EOI before INT 05h
         out     0x00, al
         int     0x05
+        cli
+        xor     ax, ax
+        mov     ds, ax
+        and     byte [WA_IRQ_GUARD], 0xFE
         jmp     .done_no_eoi
 
 .translate_key:
         ; 4. Translate scancode BL -> AL (ASCII/Kana char) via [WA_KEY_TBL_PTR]
+        ;    and adjust AH (buffered BIOS key code) for SHIFT/CTRL + special keys
+        ;    per PC-9801 BIOS INT 18h key code table:
+        ;      - F1..F10 (62h..6Bh): SHIFT -> +20h (82h..8Bh), CTRL -> +30h (92h..9Bh)
+        ;      - NFER/VF1..VF5 (51h..56h): SHIFT -> +70h (C1h..C6h), CTRL -> +80h (D1h..D6h)
+        ;      - XFER (35h), HOME/CLR (3Eh), HELP (3Fh): SHIFT -> +70h, CTRL -> +80h
         xor     al, al                  ; Default char = 0x00 (function / special keys)
-        cmp     bl, 0x60
-        jae     .enqueue                ; 0x62..0x6F (F1..F10, VF1..VF5): char=0, scan=BL
-
-        ; Choose layer 0..7 from WA_KB_SHIFT:
-        ;   bit4=CTRL(7), bit3=GRPH(6), bit2=KANA(4/5), bit1=CAPS(2/3), bit0=SHIFT(1)
+        mov     dl, bl                  ; DL = buffered AH key code (default = raw scancode)
         mov     ah, [WA_KB_SHIFT]
+
+        cmp     bl, 0x62
+        jb      .chk_ext_mod
+        cmp     bl, 0x6B
+        ja      .to_enqueue             ; 0x6C..0x6F: raw code, char=0
+        test    ah, 0x10                ; CTRL + F1..F10?
+        jz      .fn_chk_shift
+        add     dl, 0x30                ; 0x92..0x9B
+        jmp     short .to_enqueue
+.fn_chk_shift:
+        test    ah, 0x01                ; SHIFT + F1..F10?
+        jz      .to_enqueue
+        add     dl, 0x20                ; 0x82..0x8B
+.to_enqueue:
+        jmp     .enqueue_dl
+
+.chk_ext_mod:
+        cmp     bl, 0x60
+        jae     .to_enqueue             ; Safety guard (0x60/0x61 already handled)
+        cmp     bl, 0x51
+        jb      .chk_35_3e_3f
+        cmp     bl, 0x56
+        ja      .lookup_tbl
+        jmp     short .apply_70_80
+.chk_35_3e_3f:
+        cmp     bl, 0x35                ; XFER
+        je      .apply_70_80
+        cmp     bl, 0x3E                ; HOME/CLR
+        je      .apply_70_80
+        cmp     bl, 0x3F                ; HELP
+        jne     .lookup_tbl
+.apply_70_80:
+        test    ah, 0x10                ; CTRL?
+        jz      .ext_chk_shift
+        add     dl, 0x80
+        jmp     short .to_enqueue
+.ext_chk_shift:
+        test    ah, 0x01                ; SHIFT?
+        jz      .to_enqueue
+        add     dl, 0x70
+        jmp     short .to_enqueue
+
+.lookup_tbl:
+        ; Choose layer 0..7 from WA_KB_SHIFT (AH):
+        ;   bit4=CTRL(7), bit3=GRPH(6), bit2=KANA(4/5), bit1=CAPS(2/3), bit0=SHIFT(1)
         xor     cx, cx                  ; Layer = 0 (Normal)
         test    ah, 0x10                ; CTRL?
         jz      .chk_grph
@@ -208,13 +291,13 @@ int09_irq1_kbd:
         add     si, ax
         mov     al, [es:si]             ; AL = translated character code
 
-.enqueue:
-        ; 5. Push (AH = scancode BL, AL = char) into 16-entry ring buffer
+.enqueue_dl:
+        ; 5. Push (AH = key code DL, AL = char) into 16-entry ring buffer
         cmp     byte [WA_KB_COUNT], 16
         jae     .eoi                    ; Buffer full -> drop
-        mov     ah, bl
+        mov     ah, dl
         mov     di, [WA_KB_TAIL]
-        mov     [di], ax                ; [tail] = AL (char), [tail+1] = AH (scancode)
+        mov     [di], ax                ; [tail] = AL (char), [tail+1] = AH (key code)
         add     di, 2
         cmp     di, WA_KB_BUF_END
         jb      .tail_ok
@@ -230,8 +313,10 @@ int09_irq1_kbd:
 .done_no_eoi:
         pop     es
         pop     ds
+        pop     bp
         pop     di
         pop     si
+        pop     dx
         pop     cx
         pop     bx
         pop     ax

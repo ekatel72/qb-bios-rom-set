@@ -229,6 +229,8 @@ bios_init_work_area:
         mov     byte [WA_DISK_BOOT], 0x00
         mov     word [WA_TIMER_CNT], 0x0000
         mov     word [WA_TIMER_RELOAD], 0x0000
+        mov     byte [WA_IRQ_GUARD], 0x00
+        mov     byte [WA_TIMER_FLAGS], 0x00
         mov     byte [WA_CSR_DISP], 0x00
         mov     byte [WA_CSR_BLINK], 0x00
         mov     byte [WA_CSR_SHAPE], 0x00

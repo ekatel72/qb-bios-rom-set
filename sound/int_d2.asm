@@ -474,6 +474,7 @@ fn_read_reg:
 fn_write_reg:
         mov     al, [bp + STK_AX]
         mov     bl, [bp + STK_BX]
+        call    sync_ssg_vol_from_reg
         call    opn_write_reg
         ret
 
@@ -928,6 +929,7 @@ tick_all_channels:
         mov     al, dl
         push    cx
         push    di
+        call    sync_ssg_vol_from_reg
         call    opn_write_reg
         pop     di
         pop     cx
@@ -1222,23 +1224,41 @@ channel_note_on:
         and     bl, 0x0F
         call    opn_write_reg
 
-        ; Ensure tone enabled for this SSG channel in mixer reg 0x07
+        ; Preserve user/MML mixer configuration in reg 0x07 (do not clobber
+        ; noise-only channels!). Only auto-enable tone if BOTH tone (1<<ch)
+        ; and noise (8<<ch) are currently disabled for this SSG channel.
         mov     al, 0x07
         call    opn_read_reg
+        mov     al, 0x09                ; bit0=tone_dis, bit3=noise_dis
+        shl     al, cl
+        mov     ah, bl
+        and     ah, al
+        cmp     ah, al                  ; Both tone and noise disabled?
+        jne     .ssg_mixer_ok
         mov     al, 1
         shl     al, cl
         not     al
-        and     bl, al
-        or      bl, 0x80                ; keep Port B output
-        and     bl, 0xBF                ; keep Port A input
+        and     bl, al                  ; Enable tone for this channel
+        or      bl, 0x80                ; Keep Port B output
+        and     bl, 0xBF                ; Keep Port A input
         mov     al, 0x07
         call    opn_write_reg
+.ssg_mixer_ok:
 
-        ; Set SSG volume (reg 0x08 + ssg_ch)
+        ; Set SSG volume / hardware envelope enable (reg 0x08 + ssg_ch).
+        ; Preserve bit 4 (hardware envelope enable) and bits 3..0 (volume).
         mov     al, 0x08
         add     al, cl
         mov     bl, [di + CH_SSG_VOL]
-        and     bl, 0x0F
+        and     bl, 0x1F
+        call    opn_write_reg
+
+        ; If hardware envelope mode (bit 4) is active, re-trigger envelope
+        ; shape register 0x0D from shadow so each new note restarts envelope.
+        test    bl, 0x10
+        jz      .note_on_done
+        mov     bl, [WA_REG_SHADOW + 0x0D]
+        mov     al, 0x0D
         call    opn_write_reg
 
 .note_on_done:
@@ -1340,8 +1360,13 @@ load_default_fm_voice:
         ret
 
 ; =============================================================================
-; Helper: Load 51-Byte PC-98 FM Voice Block from ES:SI into FM Channel AL (0..2)
-; Input: AL = ch (0..2), ES:SI = source, DL = 0(word stride) / 1(byte stride)
+; Helper: Load PC-98 FM Voice Block from ES:SI into FM Channel AL (0..2)
+; Input: AL = ch (0..2), ES:SI = source, DL = 0(word stride 50-entry V%(4,9)) /
+;                                             1(byte stride 51-byte ROM block)
+; Note : In the 51-byte canonical/ROM layout (DL=1), indices [20..21] hold two
+;        padding bytes before SL [22..25]. In N88-BASIC's 5x10 word array
+;        DIM V%(4,9) (DL=0, 50 words), there is only one header word at [20]
+;        before SL [21..24], so insert 0 at canonical index 21 when DL == 0.
 ; =============================================================================
 load_param_block_from_es_si:
         push    ax
@@ -1350,17 +1375,38 @@ load_param_block_from_es_si:
         push    si
         push    di
         call    get_voice_ptr
+        or      dl, dl
+        jnz     .copy_bytes
+
+        ; Word-stride 50-word V%(4,9) block: [0..20] -> [0..20], 0 -> [21], [21..49] -> [22..50]
+        mov     cx, 21
+.copy_w1:
+        mov     bl, [es:si]
+        mov     [di], bl
+        add     si, 2
+        inc     di
+        loop    .copy_w1
+        mov     byte [di], 0
+        inc     di
+        mov     cx, (VOICE_PARAM_COUNT - 22) ; 29 words ([21..49] -> [22..50])
+.copy_w2:
+        mov     bl, [es:si]
+        mov     [di], bl
+        add     si, 2
+        inc     di
+        loop    .copy_w2
+        jmp     short .apply
+
+.copy_bytes:
         mov     cx, VOICE_PARAM_COUNT
-.copy_loop:
+.copy_b:
         mov     bl, [es:si]
         mov     [di], bl
         inc     si
-        or      dl, dl
-        jnz     .byte_stride
-        inc     si
-.byte_stride:
         inc     di
-        loop    .copy_loop
+        loop    .copy_b
+
+.apply:
         call    apply_fm_voice
         pop     di
         pop     si
@@ -1422,8 +1468,19 @@ apply_fm_voice:
         mov     dl, [cs:SB(fm_slot_offset) + si] ; 0, 8, 4, 12
         add     dl, cl                           ; slot_off + ch
 
-        ; 0x30 + slot + ch: (DT << 4) | (ML & 0x0F)
-        mov     bl, [di + 42]           ; DT
+        ; 0x30 + slot + ch: (hw_DT << 4) | (ML & 0x0F)
+        ; PC-98 DT is signed (-3..+3); YM2203 DT is 3-bit sign-magnitude:
+        ;   0..+3 -> 0..3, -1..-3 -> 5..7 (negate & OR 0x04)
+        mov     bl, [di + 42]           ; DT (signed i8: -3..+3)
+        test    bl, 0x80
+        jz      .dt_pos
+        neg     bl                      ; -1->1, -2->2, -3->3
+        and     bl, 0x03
+        or      bl, 0x04                ; 5, 6, 7
+        jmp     short .dt_shift
+.dt_pos:
+        and     bl, 0x07
+.dt_shift:
         shl     bl, 1
         shl     bl, 1
         shl     bl, 1
@@ -1635,10 +1692,42 @@ send_pic_eoi:
         je      .master_eoi
         out     PIC_S_CMD, al
         out     IO_WAIT_PORT, al
+        ; Check Slave PIC ISR: only send Master EOI if no other Slave IRQ is in-service
+        mov     al, 0x0B
+        out     PIC_S_CMD, al
+        out     IO_WAIT_PORT, al
+        in      al, PIC_S_CMD
+        or      al, al
+        jnz     .eoi_done
+        mov     al, 0x20
 .master_eoi:
         out     PIC_M_CMD, al
         out     IO_WAIT_PORT, al
+.eoi_done:
         pop     ax
+        ret
+
+; =============================================================================
+; Helper: Sync Per-Channel CH_SSG_VOL When External Caller/MML Writes 0x08..0x0A
+; Input: AL = OPN register number, BL = value written
+; Preserves: AX, BX
+; =============================================================================
+sync_ssg_vol_from_reg:
+        cmp     al, 0x08
+        jb      .done
+        cmp     al, 0x0A
+        ja      .done
+        push    ax
+        push    bx
+        push    di
+        sub     al, 0x05                ; reg 0x08..0x0A -> channel 3..5
+        call    get_ch_ptr
+        and     bl, 0x1F                ; keep bit 4 (HW env) + bits 3..0 (vol)
+        mov     [di + CH_SSG_VOL], bl
+        pop     di
+        pop     bx
+        pop     ax
+.done:
         ret
 
 ; =============================================================================

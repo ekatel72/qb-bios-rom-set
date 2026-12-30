@@ -744,7 +744,306 @@ def test_int18_crt_cg_graphics(
         # (9) AH=49h GBLNG1=0 defaults to 8 dots on lower 200L (y=240..247, x=480..487 = 64 pts)
         assert len(_box_pts(p0, 480, 240, 487, 247)) == 64, "AH=49h GBLNG1=0 default-8x8 mismatch"
 
-    print("[PASS] 3. INT 18h CRT/20L-mode/cursor/scroll/TVRAM/MSW-protect, CG-ROM/gaiji & Graphics (AH=40h-49h)")
+    # Verify Phase 3 INT 18h additions:
+    #   - AH=1Bh (KCG access mode: code/dot switch + 053Ch bit 3 + Mode FF1 bit 5)
+    #   - AH=44h (border color from UCWTBL GBBCC at [DS:BX+01h])
+    #   - AH=45h / AH=46h (dot pattern write/read: single-plane Replace/XOR/Reset/Set,
+    #                      multi-plane 3-plane color, non-byte-aligned X, lower 200L)
+    #   - AH=4Ah (GDC drawing timing: CH=06h flash / 16h flashless -> PRXDUPD bit 4)
+    #   - AH=47h multi-plane PRXDUPD low 2 bits aligned to Set(3) even when color=1 (G=Reset)
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_2HD_IMG,
+        cpu="v30",
+    ) as emu:
+        def _ucw_pat(
+            *,
+            on_ptn=5,
+            bcc=0,
+            dotu=0,
+            sx1=0,
+            sy1=0,
+            lng1=0,
+            wdpa=0,
+            rbuf1=0,
+            rbuf2=0,
+            rbuf3=0,
+            dtyp=0,
+            dot1=0xFFFF,
+        ) -> bytes:
+            buf = bytearray(48)
+            buf[0x00] = on_ptn
+            buf[0x01] = bcc
+            buf[0x02] = dotu
+            struct.pack_into("<HHHHHH", buf, 0x08, sx1, sy1, lng1, wdpa, rbuf1, rbuf2)
+            struct.pack_into("<H", buf, 0x14, rbuf3)
+            struct.pack_into("<H", buf, 0x20, dot1)
+            buf[0x28] = dtyp
+            return bytes(buf)
+
+        # Pattern: 19 bits MSB-first = 0b10110100_11001010_111 (bytes: B4, CA, E0)
+        pat_19 = bytes([0xB4, 0xCA, 0xE0])
+        pat_xor = bytes([0xFF, 0x00, 0xE0])
+        stub_p3 = bytes([
+            # Enable graphics display & 16-color mode
+            0xB0, 0x01, 0xE6, 0x6A,
+            0xB4, 0x40, 0xCD, 0x18,
+
+            # (1) AH=1Bh KCG dot access (AL=01h) -> save [053Ch] to [0x0100], Mode FF1 check later
+            0xB8, 0x01, 0x1B, 0xCD, 0x18,
+            0xB4, 0x0B, 0xCD, 0x18,
+            0xA2, 0x00, 0x01,       # [0x0100] = 053Ch after dot access (bit3=1)
+            # Unsupported AL=02h must not alter mode
+            0xB8, 0x02, 0x1B, 0xCD, 0x18,
+            0xB4, 0x0B, 0xCD, 0x18,
+            0xA2, 0x01, 0x01,       # [0x0101] = still bit3=1
+            # Switch back to code access (AL=00h)
+            0xB8, 0x00, 0x1B, 0xCD, 0x18,
+            0xB4, 0x0B, 0xCD, 0x18,
+            0xA2, 0x02, 0x01,       # [0x0102] = bit3=0
+
+            # (2) AH=44h Border color from UCWTBL+1 (GBBCC=0x03)
+            0xBB, 0x00, 0x02, 0xB4, 0x44, 0xCD, 0x18,
+
+            # (3) AH=4Ah Flash (CH=06h) -> save PRXDUPD to [0x0103], then Flashless (CH=16h) -> [0x0104]
+            0xB5, 0x06, 0xB4, 0x4A, 0xCD, 0x18,
+            0x31, 0xC0, 0x8E, 0xC0, 0x26, 0xA0, 0x4D, 0x05, 0xA2, 0x03, 0x01,
+            0xB5, 0x16, 0xB4, 0x4A, 0xCD, 0x18,
+            0x26, 0xA0, 0x4D, 0x05, 0xA2, 0x04, 0x01,
+            # Restore ES = DS (0x1000) for AH=45h/46h
+            0x8C, 0xD8, 0x8E, 0xC0,
+
+            # (4) AH=45h single-plane Replace on Plane 0 (CH=0x80) at (13, 10), 19 bits
+            0xBB, 0x00, 0x02, 0xB5, 0x80, 0xB4, 0x45, 0xCD, 0x18,
+            # AH=46h readback Plane 0 -> 1000:0500
+            0xBB, 0x00, 0x02, 0xB5, 0x80, 0xB4, 0x46, 0xCD, 0x18,
+
+            # (5) AH=45h single-plane XOR on Plane 0 (UCW at 0x0240) + AH=46h readback -> 1000:0510
+            0xBB, 0x40, 0x02, 0xB5, 0x80, 0xB4, 0x45, 0xCD, 0x18,
+            0xBB, 0x40, 0x02, 0xB5, 0x80, 0xB4, 0x46, 0xCD, 0x18,
+
+            # (6) Pre-fill Plane 1 (Red) row 20 with 0xFF, then AH=45h 3-plane cyan (color=5)
+            #     at (11, 20), 19 bits (UCW at 0x0280), then AH=46h 3-plane readback -> 0520/0530/0540
+            0xB8, 0x00, 0xB0, 0x8E, 0xC0,
+            0xBF, 0x40, 0x06,       # row 20 * 80 = 1600 = 0x0640
+            0xB9, 0x28, 0x00, 0xB8, 0xFF, 0xFF, 0xF3, 0xAB,
+            0x8C, 0xD8, 0x8E, 0xC0, # restore ES = 0x1000
+            0xBB, 0x80, 0x02, 0xB5, 0xB0, 0xB4, 0x45, 0xCD, 0x18,
+            0xBB, 0x80, 0x02, 0xB5, 0xB0, 0xB4, 0x46, 0xCD, 0x18,
+
+            # (7) AH=45h/46h single Plane 3 (E, CH=0xF1 = lower 200L + Plane 3) at (5, 10 -> y=210)
+            0xBB, 0xC0, 0x02, 0xB5, 0xF1, 0xB4, 0x45, 0xCD, 0x18,
+            0xBB, 0xC0, 0x02, 0xB5, 0xF1, 0xB4, 0x46, 0xCD, 0x18,
+
+            # (8) AH=47h 3-plane dot with color=1 (B=Set, R=Reset, G=Reset) -> check PRXDUPD & 3 == 3
+            0xBB, 0x00, 0x03, 0xB5, 0xB0, 0xB4, 0x47, 0xCD, 0x18,
+            0x31, 0xC0, 0x8E, 0xC0, 0x26, 0xA0, 0x4D, 0x05, 0xA2, 0x05, 0x01,
+
+            0xF4,
+        ])
+        snap_p3 = _run_stub_after_ipl(
+            emu,
+            stub_p3,
+            mem_init={
+                0x10400: pat_19,
+                0x10410: pat_xor,
+                0x10200: _ucw_pat(bcc=3, dotu=0, sx1=13, sy1=10, lng1=19, wdpa=0x0400, rbuf1=0x0500),
+                0x10240: _ucw_pat(dotu=1, sx1=13, sy1=10, lng1=19, wdpa=0x0410, rbuf1=0x0510),
+                0x10280: _ucw_pat(
+                    on_ptn=5, sx1=11, sy1=20, lng1=19, wdpa=0x0400,
+                    rbuf1=0x0520, rbuf2=0x0530, rbuf3=0x0540,
+                ),
+                0x102C0: _ucw_pat(dotu=3, sx1=5, sy1=10, lng1=19, wdpa=0x0400, rbuf1=0x0550),
+                0x10300: _ucw_pat(on_ptn=1, sx1=40, sy1=40, dtyp=0),
+            },
+        )
+        sts = emu.mem.read_phys(0x10100, 6)
+        assert (sts[0] & 0x08) != 0, f"AH=1Bh AL=01h must set 053Ch bit 3, got 0x{sts[0]:02X}"
+        assert (sts[1] & 0x08) != 0, f"AH=1Bh AL=02h must be ignored, got 0x{sts[1]:02X}"
+        assert (sts[2] & 0x08) == 0, f"AH=1Bh AL=00h must clear 053Ch bit 3, got 0x{sts[2]:02X}"
+        assert (int(snap_p3.gdc.mode_ff1) & 0x20) == 0, "Mode FF1 bit 5 should be 0 (code access)"
+        assert (sts[3] & 0x10) == 0, f"AH=4Ah CH=06h must clear PRXDUPD bit 4, got 0x{sts[3]:02X}"
+        assert (sts[4] & 0x10) != 0, f"AH=4Ah CH=16h must set PRXDUPD bit 4, got 0x{sts[4]:02X}"
+        assert bool(snap_p3.gdc.slave.display_enabled), "AH=4Ah must preserve Slave GDC display ON"
+        assert (sts[5] & 0x03) == 0x03, (
+            f"AH=47h multi-plane must align PRXDUPD low 2 bits to Set(3), got 0x{sts[5]:02X}"
+        )
+
+        # AH=45h/46h pattern readbacks
+        rb_rep = emu.mem.read_phys(0x10500, 3)
+        assert rb_rep == pat_19, f"AH=45h/46h Replace readback mismatch: {rb_rep.hex()} vs {pat_19.hex()}"
+        rb_xor = emu.mem.read_phys(0x10510, 3)
+        exp_xor = bytes(a ^ b for a, b in zip(pat_19, pat_xor))
+        assert rb_xor == exp_xor, f"AH=45h/46h XOR readback mismatch: {rb_xor.hex()} vs {exp_xor.hex()}"
+
+        rb_b = emu.mem.read_phys(0x10520, 3)
+        rb_r = emu.mem.read_phys(0x10530, 3)
+        rb_g = emu.mem.read_phys(0x10540, 3)
+        # Plane 1 (Red) was prefilled 0xFF; pattern=1 cleared R, pattern=0 preserved R (19 bits -> mask 0xFF, 0xFF, 0xE0)
+        exp_r = bytes([pat_19[0] ^ 0xFF, pat_19[1] ^ 0xFF, (pat_19[2] ^ 0xFF) & 0xE0])
+        assert rb_b == pat_19 and rb_g == pat_19 and rb_r == exp_r, (
+            f"AH=45h/46h 3-plane mismatch: B={rb_b.hex()} R={rb_r.hex()} (exp {exp_r.hex()}) G={rb_g.hex()}"
+        )
+        rb_e = emu.mem.read_phys(0x10550, 3)
+        assert rb_e == pat_19, f"AH=45h/46h Plane 3 lower-200L mismatch: {rb_e.hex()}"
+
+    print(
+        "[PASS] 3. INT 18h CRT/20L/cursor/scroll/TVRAM/MSW-protect, CG-ROM/gaiji/1Bh "
+        "& Graphics (AH=40h-4Ah)"
+    )
+
+
+def test_int09_keyboard_compat(
+    bios_rom: Path, itf_rom: Path, font_rom: Path, sound_rom: Path
+) -> None:
+    """Verify INT 09h / INT 18h keyboard compatibility:
+      - Key table FD80:0E00 consistency (0x33 Normal/CAPS=0, Shift='_', Kana, GRPH, CTRL)
+      - CAPS / KANA Make/Break state in 0000:053A & character translation
+      - SHIFT/CTRL + F1..F10 (82h..8Bh / 92h..9Bh), VF1..VF5 (C2h..C6h / D2h..D6h),
+        XFER (A5h/B5h), HOME/CLR (AEh/BEh), HELP (AFh/BFh)
+      - STOP (0x60 -> INT 06h) & COPY (0x61 -> INT 05h) dispatch without buffer pollution
+        and COPY re-entrancy guard.
+    """
+    from qutebee_debug import Key
+
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_2HD_IMG,
+        cpu="v30",
+    ) as emu:
+        # Install custom INT 05h (COPY) and INT 06h (STOP) counters in scratch RAM at 1000:0080 / 00A0
+        # INT 05h increments [1000:0100], enables STI, and checks that nested COPY is blocked
+        # INT 06h increments [1000:0102]
+        stub_setup = bytes([
+            0xFA,                               # cli
+            0x31, 0xC0, 0x8E, 0xC0,             # xor ax, ax; mov es, ax
+            0x26, 0xC7, 0x06, 0x14, 0x00, 0x80, 0x00,  # INT 05h off = 0080
+            0x26, 0xC7, 0x06, 0x16, 0x00, 0x00, 0x10,  # INT 05h seg = 1000
+            0x26, 0xC7, 0x06, 0x18, 0x00, 0xA0, 0x00,  # INT 06h off = 00A0
+            0x26, 0xC7, 0x06, 0x1A, 0x00, 0x00, 0x10,  # INT 06h seg = 1000
+            0xC7, 0x06, 0x00, 0x01, 0x00, 0x00,        # [0x0100] = 0
+            0xC7, 0x06, 0x02, 0x01, 0x00, 0x00,        # [0x0102] = 0
+            0xFB,                               # sti
+            0xF4,                               # hlt (breakpoint)
+        ])
+        int05_cb = bytes([
+            0x2E, 0xFF, 0x06, 0x00, 0x01,  # inc word [cs:0x0100]
+            0xCF,                          # iret
+        ])
+        int06_cb = bytes([
+            0x2E, 0xFF, 0x06, 0x02, 0x01,  # inc word [cs:0x0102]
+            0xCF,                          # iret
+        ])
+        _run_stub_after_ipl(
+            emu,
+            stub_setup,
+            mem_init={0x10080: int05_cb, 0x100A0: int06_cb},
+        )
+
+        # Verify FD80:0E00 key table spots directly in ROM
+        ktbl = emu.mem.read_phys(0xFE600, 0x300)
+        assert ktbl[0 * 96 + 0x33] == 0x00 and ktbl[2 * 96 + 0x33] == 0x00, "0x33 Normal/CAPS must be 0x00"
+        assert ktbl[1 * 96 + 0x33] == ord("_") and ktbl[3 * 96 + 0x33] == ord("_")
+        assert ktbl[4 * 96 + 0x33] == 0xDB and ktbl[5 * 96 + 0x03] == 0xA7  # ﾛ, ｧ
+        assert ktbl[6 * 96 + 0x00] == 0x1B and ktbl[6 * 96 + 0x42] == ord("7")  # GRPH ESC & KP_7
+        assert ktbl[7 * 96 + 0x1D] == 0x01 and ktbl[7 * 96 + 0x2B] == 0x03  # Ctrl+A, Ctrl+C
+
+        # Put CPU into STI; JMP $ idle loop so IRQ1 fires cleanly when keys are pressed
+        emu.mem.write_phys(0x10040, bytes([0xFB, 0xEB, 0xFE]))
+        emu.regs.update(cs=0x1000, ip=0x0040)
+
+        def _pop_all_keys() -> list[tuple[int, int]]:
+            out = []
+            cnt = emu.mem.read_phys(0x0528, 1)[0]
+            head = struct.unpack("<H", emu.mem.read_phys(0x0524, 2))[0]
+            for _ in range(cnt):
+                ch, sc = emu.mem.read_phys(head, 2)
+                out.append((sc, ch))
+                head += 2
+                if head >= 0x0522:
+                    head = 0x0502
+            # Clear buffer cleanly
+            emu.mem.write_phys(0x0524, struct.pack("<HHB", 0x0502, 0x0502, 0))
+            return out
+
+        # (a) CAPS Make -> 'a' becomes 'A' -> CAPS Break -> 'a' becomes 'a'
+        emu.push_key(Key.CAPS, True)
+        emu.step_frames(3, render=False)
+        assert (emu.mem.read_phys(0x053A, 1)[0] & 0x02) != 0, "CAPS Make must set WA_KB_SHIFT bit 1"
+        emu.press_key(Key.A, hold_frames=2, render=False)
+        emu.step_frames(2, render=False)
+        emu.push_key(Key.CAPS, False)
+        emu.step_frames(3, render=False)
+        assert (emu.mem.read_phys(0x053A, 1)[0] & 0x02) == 0, "CAPS Break must clear WA_KB_SHIFT bit 1"
+        emu.press_key(Key.A, hold_frames=2, render=False)
+        emu.step_frames(2, render=False)
+
+        # (b) KANA Make -> 'a' becomes 0xC1 (ﾁ) -> KANA Break
+        emu.push_key(Key.KANA, True)
+        emu.step_frames(3, render=False)
+        assert (emu.mem.read_phys(0x053A, 1)[0] & 0x04) != 0, "KANA Make must set WA_KB_SHIFT bit 2"
+        emu.press_key(Key.A, hold_frames=2, render=False)
+        emu.step_frames(2, render=False)
+        emu.push_key(Key.KANA, False)
+        emu.step_frames(3, render=False)
+        assert (emu.mem.read_phys(0x053A, 1)[0] & 0x04) == 0, "KANA Break must clear WA_KB_SHIFT bit 2"
+
+        keys_ab = _pop_all_keys()
+        assert keys_ab == [(0x1D, ord("A")), (0x1D, ord("a")), (0x1D, 0xC1)], (
+            f"CAPS/KANA key translation mismatch: {[(hex(s), hex(c)) for s, c in keys_ab]}"
+        )
+
+        # (c) F1, SHIFT+F1, CTRL+F1, VF1, SHIFT+VF1, CTRL+VF1, SHIFT+XFER, CTRL+HELP
+        emu.press_key(Key.F1, hold_frames=2, render=False)
+        emu.push_key(Key.SHIFT, True)
+        emu.step_frames(2, render=False)
+        emu.press_key(Key.F1, hold_frames=2, render=False)
+        emu.press_key(Key.VF1, hold_frames=2, render=False)
+        emu.press_key(Key.XFER, hold_frames=2, render=False)
+        emu.push_key(Key.SHIFT, False)
+        emu.step_frames(2, render=False)
+        emu.push_key(Key.CTRL, True)
+        emu.step_frames(2, render=False)
+        emu.press_key(Key.F1, hold_frames=2, render=False)
+        emu.press_key(Key.VF1, hold_frames=2, render=False)
+        emu.press_key(Key.HELP, hold_frames=2, render=False)
+        emu.push_key(Key.CTRL, False)
+        emu.step_frames(3, render=False)
+
+        keys_fn = _pop_all_keys()
+        exp_fn = [
+            (0x62, 0x00), (0x82, 0x00), (0xC2, 0x00), (0xA5, 0x00),
+            (0x92, 0x00), (0xD2, 0x00), (0xBF, 0x00),
+        ]
+        assert keys_fn == exp_fn, (
+            f"Function/special key modifier codes mismatch: "
+            f"got {[(hex(s), hex(c)) for s, c in keys_fn]}, exp {[(hex(s), hex(c)) for s, c in exp_fn]}"
+        )
+
+        # (d) STOP (0x60 -> INT 06h) & COPY (0x61 -> INT 05h) dispatch without ring buffer entry
+        emu.press_key(Key.STOP, hold_frames=2, render=False)
+        emu.step_frames(3, render=False)
+        emu.press_key(Key.COPY, hold_frames=2, render=False)
+        emu.step_frames(3, render=False)
+        copy_cnt, stop_cnt = struct.unpack("<HH", emu.mem.read_phys(0x10100, 4))
+        assert copy_cnt == 1 and stop_cnt == 1, f"COPY/STOP counts mismatch: copy={copy_cnt}, stop={stop_cnt}"
+        assert _pop_all_keys() == [], "STOP/COPY must not enqueue into keyboard ring buffer"
+
+        # Verify COPY re-entrancy guard: with WA_IRQ_GUARD bit 0 set, COPY is suppressed
+        emu.mem.write_phys(0x0594, b"\x01")
+        emu.press_key(Key.COPY, hold_frames=2, render=False)
+        emu.step_frames(3, render=False)
+        copy_cnt2 = struct.unpack("<H", emu.mem.read_phys(0x10100, 2))[0]
+        assert copy_cnt2 == 1, f"COPY re-entrancy guard failed: copy_cnt became {copy_cnt2}"
+        emu.mem.write_phys(0x0594, b"\x00")
+
+    print("[PASS] 3b. INT 09h/18h keyboard table, CAPS/KANA, SHIFT/CTRL fn keys & STOP/COPY")
 
 
 def test_int1c_rtc_and_timer(
@@ -816,7 +1115,77 @@ def test_int1c_rtc_and_timer(
         assert cb_cnt == 1, f"Expected one-shot timer callback count == 1, got {cb_cnt}"
         assert (int(snap.pic.master.imr) & 0x01) != 0, "IRQ0 should be re-masked after one-shot timer"
 
-    print("[PASS] 4. INT 1Ch uPD4990A RTC read/write & INT 08h/1Ch one-shot interval timer")
+    # (b) Edge cases:
+    #   - AH=03h continuous timer (CX=2) fires INT 07h repeatedly (>= 3 times),
+    #     keeps IRQ0 unmasked, and prevents re-entrancy when callback executes STI.
+    #   - AH=02h with CX=0 treats 0 as 65,536 ticks (decrements 0 -> 0xFFFF -> ...).
+    with open_session(
+        bios_rom=bios_rom,
+        itf_rom=itf_rom,
+        font_rom=font_rom,
+        sound_rom=sound_rom,
+        fd0=FD98_2HD_IMG,
+        cpu="v30",
+    ) as emu:
+        # Start continuous timer CX=2, wait until cb_cnt >= 3, then test AH=02h CX=0
+        # Callback checks re-entrancy counter [0x0132]: increments on entry, runs STI +
+        # brief busy-loop (or HLT), records max depth in [0x0134], decrements on exit.
+        cont_stub = bytes([
+            0xC7, 0x06, 0x30, 0x01, 0x00, 0x00,  # [0x0130] = cb_cnt = 0
+            0xC7, 0x06, 0x32, 0x01, 0x00, 0x00,  # [0x0132] = active_depth = 0
+            0xC7, 0x06, 0x34, 0x01, 0x00, 0x00,  # [0x0134] = max_depth = 0
+            0xBB, 0x80, 0x00,                    # bx = 0x0080
+            0xB9, 0x02, 0x00,                    # cx = 2 (20 ms continuous)
+            0xB4, 0x03, 0xCD, 0x1C,              # int 1Ch (AH=03h continuous)
+            # Wait until [0x0130] >= 3
+            0xFB,                                # sti
+            0xF4,                                # hlt
+            0x83, 0x3E, 0x30, 0x01, 0x03,        # cmp word [0x0130], 3
+            0x72, 0xF8,                          # jb -8
+            # Now arm AH=02h with CX=0 (65536 ticks) and let a few ticks pass
+            0xBB, 0x80, 0x00,
+            0xB9, 0x00, 0x00,                    # cx = 0 -> 65536 ticks
+            0xB4, 0x02, 0xCD, 0x1C,              # int 1Ch (AH=02h)
+            0xFB,                                # sti
+            0xF4,                                # hlt (1st tick: 0 -> 0xFFFF)
+            0xF4,                                # hlt (2nd tick: 0xFFFF -> 0xFFFE)
+            0xF4,                                # final hlt (breakpoint)
+        ])
+        cont_cb = bytes([
+            0x2E, 0xFF, 0x06, 0x30, 0x01,        # inc word [cs:0x0130]
+            0x2E, 0xFF, 0x06, 0x32, 0x01,        # inc word [cs:0x0132]
+            0x2E, 0xA1, 0x32, 0x01,              # mov ax, [cs:0x0132]
+            0x2E, 0x3B, 0x06, 0x34, 0x01,        # cmp ax, [cs:0x0134]
+            0x76, 0x04,                          # jbe +4
+            0x2E, 0xA3, 0x34, 0x01,              # mov [cs:0x0134], ax
+            # Enable interrupts inside callback and spin/HLT once to verify no re-entry
+            0xFB,                                # sti
+            0xF4,                                # hlt (another IRQ0 fires while inside cb!)
+            0xFA,                                # cli
+            0x2E, 0xFF, 0x0E, 0x32, 0x01,        # dec word [cs:0x0132]
+            0xCF,                                # iret
+        ])
+        snap_c = _run_stub_after_ipl(
+            emu,
+            cont_stub,
+            max_frames=40,
+            mem_init={0x10080: cont_cb},
+        )
+        cnt_c, cur_d, max_d = struct.unpack("<HHH", emu.mem.read_phys(0x10130, 6))
+        assert cnt_c >= 3, f"Continuous timer AH=03h expected >= 3 callbacks, got {cnt_c}"
+        assert cur_d == 0 and max_d == 1, (
+            f"INT 08h/07h re-entrancy guard failed: cur_depth={cur_d}, max_depth={max_d}"
+        )
+        rem_cnt = struct.unpack("<H", emu.mem.read_phys(0x058A, 2))[0]
+        assert 0xFF00 <= rem_cnt <= 0xFFFF, (
+            f"INT 1Ch AH=02h CX=0 must count down from 65536 (0xFFFF..), got 0x{rem_cnt:04X}"
+        )
+        assert (int(snap_c.pic.master.imr) & 0x01) == 0, "IRQ0 should remain unmasked during CX=0 countdown"
+
+    print(
+        "[PASS] 4. INT 1Ch uPD4990A RTC read/write & INT 08h/1Ch timer "
+        "(one-shot, continuous, CX=0=65536, re-entrancy guard)"
+    )
 
 
 def test_int1f_int19_int1a(
@@ -957,6 +1326,7 @@ def main(argv: list[str] | None = None) -> int:
     test_freedos_full_interactive(args.bios, args.itf, args.font, args.sound)
     test_int1b_multi_sector_and_64k_dma_boundary(args.bios, args.itf, args.font, args.sound)
     test_int18_crt_cg_graphics(args.bios, args.itf, args.font, args.sound)
+    test_int09_keyboard_compat(args.bios, args.itf, args.font, args.sound)
     test_int1c_rtc_and_timer(args.bios, args.itf, args.font, args.sound)
     test_int1f_int19_int1a(args.bios, args.itf, args.font, args.sound)
     print("\nALL qb_bios.rom INT & FreeDOS VERIFICATION TESTS PASSED.")

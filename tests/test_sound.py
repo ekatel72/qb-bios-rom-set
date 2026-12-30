@@ -278,7 +278,24 @@ def verify_n88basic_and_int_d2(
         tl_op2 = _call_int_d2(emu, code_seg=code_seg, ax=0x1700, bx=28, expect_bx_preserved=False)
         reg48 = _call_int_d2(emu, code_seg=code_seg, ax=0x1048, expect_bx_preserved=False)
         assert (tl_op2, reg48) == (119, 8), f"AH=18h single-param write failed: tl={tl_op2}, reg48={reg48}"
-        print("  [PASS] INT D2h AH=16h/17h/18h 51-byte FM voice R/W & OPN register sync verified")
+        # Negative DT encoding: Op3 DT (index 44) = -1 (0xFF) -> YM2203 sign-magnitude 5 -> reg 0x34 = (5<<4)|ML(2) = 0x52
+        _call_int_d2(emu, code_seg=code_seg, ax=0x1800, bx=44, dx=0x00FF)
+        reg34 = _call_int_d2(emu, code_seg=code_seg, ax=0x1034, expect_bx_preserved=False)
+        assert reg34 == 0x52, f"Negative DT=-1 sign-magnitude mismatch: reg34=0x{reg34:02X}, expected 0x52"
+
+        # Word-stride (DL=0) 50-word N88-BASIC V%(4,9) block on ch1: verifies index 21 pad insertion
+        # (TL Op4 at word[29] -> canonical[30] -> reg 0x4D = 127 - 120 = 7)
+        word_voice = [0] * 50
+        word_voice[0] = (4 << 3) | 2       # FB=4, ALG=2 -> reg 0xB1 = 0x22
+        word_voice[29] = 120               # Op4 TL in V%(4,9) -> reg 0x4D = 127 - 120 = 7
+        emu.mem.write_phys(data_phys + 0x0080, struct.pack("<50H", *word_voice))
+        _call_int_d2(emu, code_seg=code_seg, ax=0x1601, bx=0x0080, dx=0x0000, es=data_seg)
+        reg_b1 = _call_int_d2(emu, code_seg=code_seg, ax=0x10B1, expect_bx_preserved=False)
+        reg_4d = _call_int_d2(emu, code_seg=code_seg, ax=0x104D, expect_bx_preserved=False)
+        assert (reg_b1, reg_4d) == (0x22, 7), (
+            f"Word-stride V%(4,9) AH=16h DL=0 mismatch: B1=0x{reg_b1:02X}, 4D={reg_4d}"
+        )
+        print("  [PASS] INT D2h AH=16h/17h/18h 51B/50W FM voice R/W & OPN register sync verified")
 
         # 7) AH=13h NOTE (O4 A = 45 / 0x2D on FM ch 0 + SSG ch 3) & AH=19h STOP live audio
         _call_int_d2(emu, code_seg=code_seg, ax=0x1300, bx=(45 << 8) | 48)  # FM ch0, O4 A (440 Hz)
@@ -297,8 +314,37 @@ def verify_n88basic_and_int_d2(
         _call_int_d2(emu, code_seg=code_seg, ax=0x1900)
         ssg_quiet, _ = _peak_audio(emu, 4)
         assert ssg_quiet < 0.002, f"AH=19h STOP did not silence SSG (peak={ssg_quiet:.4f})"
+
+        # 7b) Phase 3 SSG verification: V<n> volume tracking, hardware envelope (bit 4)
+        #     preservation across NOTE, and noise-only mixer (reg 0x07) preservation!
+        # Fixed volume V5 on SSG ch0 (reg 0x08 = 0x05) -> NOTE must keep reg 0x08 == 0x05
+        _call_int_d2(emu, code_seg=code_seg, ax=0x1108, bx=0x0005)
+        _call_int_d2(emu, code_seg=code_seg, ax=0x1303, bx=(45 << 8) | 12)
+        got_v5 = _call_int_d2(emu, code_seg=code_seg, ax=0x1008, expect_bx_preserved=False)
+        assert got_v5 == 0x0005, f"SSG NOTE overwrote V5 volume: got 0x{got_v5:02X}, expected 0x05"
+
+        # Hardware envelope mode (reg 0x08 = 0x18 [bit 4 set], reg 0x0B/0x0C/0x0D) + noise-only
+        # mixer on SSG ch0 (reg 0x07 = 0xB1: ch0 tone=1 [off], ch0 noise=0 [on]):
+        # NOTE must keep BOTH reg 0x08 bit 4 == 1 AND reg 0x07 tone bit disabled (0xB1)!
+        _call_int_d2(emu, code_seg=code_seg, ax=0x1107, bx=0x00B1)  # ch0 noise-only
+        _call_int_d2(emu, code_seg=code_seg, ax=0x110B, bx=0x00B8)  # env period lo
+        _call_int_d2(emu, code_seg=code_seg, ax=0x110C, bx=0x000B)  # env period hi
+        _call_int_d2(emu, code_seg=code_seg, ax=0x110D, bx=0x0009)  # env shape 9
+        _call_int_d2(emu, code_seg=code_seg, ax=0x1108, bx=0x0018)  # HW env ON (bit 4)
+        _call_int_d2(emu, code_seg=code_seg, ax=0x1303, bx=(45 << 8) | 12)
+        got_env = _call_int_d2(emu, code_seg=code_seg, ax=0x1008, expect_bx_preserved=False)
+        got_mix = _call_int_d2(emu, code_seg=code_seg, ax=0x1007, expect_bx_preserved=False)
+        assert got_env == 0x0018, f"SSG NOTE clobbered HW env bit 4: got 0x{got_env:02X}, exp 0x18"
+        assert (got_mix & 0x3F) == 0x31, (
+            f"SSG NOTE clobbered noise-only mixer reg 0x07: got 0x{got_mix:02X}, exp low6=0x31"
+        )
+        # Restore standard tone mixer + volume 12 before PLAY test
+        _call_int_d2(emu, code_seg=code_seg, ax=0x1900)
+        _call_int_d2(emu, code_seg=code_seg, ax=0x1107, bx=0x00B8)
+        _call_int_d2(emu, code_seg=code_seg, ax=0x1108, bx=0x000C)
+
         print(
-            f"  [PASS] INT D2h AH=13h NOTE & AH=19h STOP live audio verified "
+            f"  [PASS] INT D2h AH=13h NOTE, SSG V/HW-env/noise-mixer & AH=19h STOP verified "
             f"(FM peak={fm_peak:.3f}, SSG peak={ssg_peak:.3f}, quiet={ssg_quiet:.4f})"
         )
 
